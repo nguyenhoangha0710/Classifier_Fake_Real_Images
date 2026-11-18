@@ -44,6 +44,7 @@ CAPD_DEFAULTS.update(
     dinov3_weights=None, dinov3_repo=None,
     # --- CAPD ---
     lora_rank=8, lora_alpha=8.0, head_hidden=256, lse_r=5.0,
+    head_mode='patch',  # 'patch' = CAPD; 'gap' = A2 (GAP + Linear + BCE); 'patch_nogap' = C3 (CAPD without GAP branch / L_gap)
     lambda_neg=0.5, lambda_gap_max=0.5, gap_warmup_steps=315,
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
     warmup_steps=500, grad_clip=None,
@@ -68,6 +69,24 @@ def backbone_spec(cfg):
     if cfg['backbone'] == 'dinov3':
         return dict(patch=16, mean=(.485, .456, .406), std=(.229, .224, .225))
     raise ValueError(f"backbone must be 'clip' or 'dinov3', got {cfg['backbone']!r}")
+
+
+def apply_head_mode(cfg):
+    """Ablation A2 ('gap'): no PatchHead; image logit = Linear(GAP(tokens)) = mean_i Linear(t_i).
+    Expressed through the shared code paths: lse_r=0 means mean pooling (the r->0 limit of LSE),
+    lambda_neg=0 and no L_gap branch, so the only loss is BCE(Linear(GAP(tokens)), y)."""
+    if cfg.get('head_mode', 'patch') not in ('patch', 'gap', 'patch_nogap', 'gap_frozen', 'patch_frozen', 'gap_pix'):
+        raise ValueError("head_mode must be 'patch', 'gap', 'patch_nogap', 'gap_frozen', 'patch_frozen' or 'gap_pix'")
+    if cfg.get('head_mode') in ('gap', 'gap_frozen', 'gap_pix'):
+        # 'gap_pix' (A2-pix): A2 image head + separate per-patch Linear supervised by the B-Free mask (L_pix)
+        cfg.update(lse_r=0.0, lambda_neg=0.0, lambda_gap_max=0.0, gap_warmup_steps=0)
+    if cfg.get('head_mode') in ('gap_frozen', 'patch_frozen'):
+        # A1 'gap_frozen': frozen DINOv3, NO LoRA, linear probe on GAP(tokens)
+        # A3 'patch_frozen': frozen DINOv3, NO LoRA, full CAPD head + loss (PatchHead + LSE + L_neg + L_gap warmup)
+        cfg.update(gradient_checkpointing=False)   # no backbone gradients -> nothing to checkpoint
+    if cfg.get('head_mode') == 'patch_nogap':   # ablation C3: no auxiliary GAP->Linear branch, no L_gap
+        cfg.update(lambda_gap_max=0.0, gap_warmup_steps=0)
+    return cfg
 
 
 def validate_capd(cfg):
@@ -375,17 +394,24 @@ class CAPD(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.backbone = ClipBackbone(cfg) if cfg['backbone'] == 'clip' else Dinov3Backbone(cfg)
-        n = inject_lora(self.backbone.lora_root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
-        if n != self.backbone.expected_lora:
-            raise RuntimeError(f'LoRA injected into {n} layers, expected {self.backbone.expected_lora}')
+        self.head_mode = cfg.get('head_mode', 'patch')
+        self.frozen = self.head_mode in ('gap_frozen', 'patch_frozen')
+        if not self.frozen:   # A1 / A3 (*_frozen): backbone stays fully frozen, no LoRA
+            n = inject_lora(self.backbone.lora_root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
+            if n != self.backbone.expected_lora:
+                raise RuntimeError(f'LoRA injected into {n} layers, expected {self.backbone.expected_lora}')
         self.patch = backbone_spec(cfg)['patch']
         d, hid = 1024, cfg['head_hidden']
-        self.norm = nn.LayerNorm(d)
-        self.dw = nn.Conv2d(d, d, 3, padding=1, groups=d)
-        self.pw1 = nn.Conv2d(d, hid, 1)
-        self.pw2 = nn.Conv2d(hid, 1, 1)
-        self.gap_head = nn.Linear(d, 1)
-        nn.init.zeros_(self.pw2.bias)
+        if self.head_mode in ('patch', 'patch_nogap', 'patch_frozen'):
+            self.norm = nn.LayerNorm(d)
+            self.dw = nn.Conv2d(d, d, 3, padding=1, groups=d)
+            self.pw1 = nn.Conv2d(d, hid, 1)
+            self.pw2 = nn.Conv2d(hid, 1, 1)
+            nn.init.zeros_(self.pw2.bias)
+        if self.head_mode != 'patch_nogap':
+            self.gap_head = nn.Linear(d, 1)
+        if self.head_mode == 'gap_pix':   # A2-pix: per-patch Linear for the localization map (L_pix)
+            self.pix_head = nn.Linear(d, 1)
 
     def train(self, mode=True):
         super().train(mode)
@@ -401,16 +427,75 @@ class CAPD(nn.Module):
     def forward(self, x):
         b, _, hh, ww = x.shape
         h, w = hh // self.patch, ww // self.patch
-        tok = self.backbone(x)
+        if self.frozen:
+            with torch.no_grad():   # A1 / A3: frozen features, gradients only reach gap_head
+                tok = self.backbone(x)
+            tok = tok.detach()
+        else:
+            tok = self.backbone(x)
         if tok.shape[1] != h * w:
             raise RuntimeError(f'patch tokens {tok.shape[1]} != grid {h}x{w}')
+        if self.head_mode == 'gap_pix':
+            # A2-pix: patch map s_i = pix_head(t_i) (L_pix); image logit g = gap_head(GAP(t)) (BCE, as A2)
+            s = self.pix_head(tok).squeeze(-1)
+            g = self.gap_head(tok.mean(1)).squeeze(1)
+            return s.float(), g.float(), (h, w)
+        if self.head_mode in ('gap', 'gap_frozen'):
+            # A2 / A1: per-patch linear score s_i = w.t_i + b (heatmap only); image logit = mean_i s_i = Linear(GAP(t))
+            s = self.gap_head(tok).squeeze(-1)
+            return s.float(), s.float().mean(1), (h, w)
         grid = self.norm(tok).transpose(1, 2).reshape(b, -1, h, w)
         s = self.pw2(F.gelu(self.pw1(F.gelu(self.dw(grid))))).flatten(1)
+        if self.head_mode == 'patch_nogap':   # no GAP branch: placeholder logit, weight 0 in the loss
+            return s.float(), s.new_zeros(b, dtype=torch.float32), (h, w)
         g = self.gap_head(tok.mean(1)).squeeze(1)
         return s.float(), g.float(), (h, w)
 
 
+def image_logit(s, g, cfg):
+    """Image logit used for prediction / BCE: the separate GAP head for 'gap_pix', else pooled patch scores."""
+    return g if cfg.get('head_mode') == 'gap_pix' else lse_pool(s, cfg['lse_r'])
+
+
+def bfree_mask_path(image_path, coco_id):
+    """Official B-Free mask (mask/mask/<id>.png) next to the image folders (<root>/<branch>/<branch>/<id>.png)."""
+    image_path = Path(image_path)
+    for base in (image_path.parents[2], image_path.parents[1]):
+        for sub in ('mask/mask', 'mask'):
+            p = base / sub / f'{coco_id}.png'
+            if p.is_file():
+                return p
+    return None
+
+
+def patch_mask_fraction(mask_bool, cfg):
+    """Fraction of each patch inside the mask, on the same crop/pad geometry as the image. Pad patches -> -1."""
+    H, W = mask_bool.shape
+    g = capd_geometry(W, H, cfg)
+    a = mask_bool[g['crop_top']:g['crop_top'] + g['crop_h'], g['crop_left']:g['crop_left'] + g['crop_w']].astype(np.float32)
+    P, gh, gw = backbone_spec(cfg)['patch'], g['grid_h'], g['grid_w']
+    full = np.zeros((gh * P, gw * P), np.float32); valid = np.zeros_like(full)
+    full[:g['crop_h'], :g['crop_w']] = a; valid[:g['crop_h'], :g['crop_w']] = 1
+    inside = full.reshape(gh, P, gw, P).sum((1, 3)); n = valid.reshape(gh, P, gw, P).sum((1, 3))
+    frac = inside / np.maximum(n, 1)
+    frac[n < P * P] = -1.0
+    return frac
+
+
+def patch_targets(frac, label, pos_min=0.5):
+    """Per-patch target: real image -> 0; fake: frac >= pos_min -> 1, frac == 0 -> 0 (real background), else ignore (-1)."""
+    t = np.full(frac.shape, -1, np.int8)
+    if int(label) == 0:
+        t[frac >= 0] = 0
+    else:
+        t[frac >= pos_min] = 1
+        t[frac == 0] = 0
+    return t
+
+
 def lse_pool(s, r):
+    if r <= 0:          # r -> 0 limit of LSE = mean pooling (ablation A2, head_mode='gap')
+        return s.mean(1)
     return (torch.logsumexp(r * s, dim=1) - math.log(s.shape[1])) / r
 
 
@@ -426,6 +511,24 @@ def windowed_lse(smap, r, k):
 def _lse_subset(grid, r, rows, cols):
     sub = grid[:rows, :cols].reshape(1, -1)
     return float(lse_pool(sub, r)[0]) if sub.numel() else float('nan')
+
+
+def localization_row(smap, row, meta, cfg):
+    """A2-pix eval on origBG fakes: patch AUC (inside official mask vs real background), mean scores, IoU at s>0."""
+    mp = bfree_mask_path(row.path, row.coco_id) if 'path' in row else None
+    if mp is None:
+        return dict(loc_mask_found=0)
+    with Image.open(mp) as m:
+        mb = np.asarray(m.convert('L')) > 127
+    frac = patch_mask_fraction(mb, cfg)
+    pos, neg = frac >= 0.5, frac == 0
+    out = dict(loc_mask_found=1, loc_mask_frac=float(mb.mean()), loc_s_in=float(smap[pos].mean()) if pos.any() else float('nan'),
+               loc_s_bg=float(smap[neg].mean()) if neg.any() else float('nan'))
+    if pos.any() and neg.any():
+        out['loc_auc'] = float(roc_auc_score(np.r_[np.ones(pos.sum()), np.zeros(neg.sum())], np.r_[smap[pos], smap[neg]]))
+        pred = smap > 0
+        out['loc_iou'] = float((pred & pos).sum() / max(1, (pred | pos)[pos | neg].sum()))
+    return out
 
 
 def score_details(s_row, hw, r, pad_right=0, pad_bottom=0):
@@ -505,11 +608,11 @@ def predict_frame(model, frame, cfg, seed, device, mode, case='native', smap_lim
     for bi, (images, labels, indices, metas) in enumerate(capd_loader(frame, cfg, seed, mode, case=case)):
         for x, y, ix, meta in zip(images, labels, indices.tolist(), metas):
             with amp(cfg, device):
-                s, _, hw = model(x[None].to(device))
+                s, g, hw = model(x[None].to(device))
             if not torch.isfinite(s).all():
                 nonfinite += 1
                 s = torch.nan_to_num(s, nan=0.0, posinf=30.0, neginf=-30.0)
-            zz = lse_pool(s, cfg['lse_r'])[0]
+            zz = image_logit(s, g, cfg)[0]
             z[ix] = float(zz)
             loss_sum += float(F.binary_cross_entropy_with_logits(zz, y.float().to(device)))
             rows[ix] = dict(meta, **score_details(s[0], hw, cfg['lse_r'], meta.get('pad_right', 0), meta.get('pad_bottom', 0)))
@@ -591,7 +694,7 @@ def train_capd(model, train, val, cfg, seed, device, folder, signature):
                 yf = y.float().to(device)[None]
                 with amp(cfg, device):
                     s, g, hw = model(x[None].to(device))
-                z = lse_pool(s, cfg['lse_r'])
+                z = image_logit(s, g, cfg)
                 l_img = F.binary_cross_entropy_with_logits(z, yf)
                 l_gap = F.binary_cross_entropy_with_logits(g, yf)
                 l_neg = F.softplus(s).mean() if int(y) == 0 else s.sum() * 0.0
@@ -785,15 +888,19 @@ def eval_bfree(model, cfg, seed, device, folder, epoch):
     for images, labels, indices, metas in loader_:
         for x, y, ix, meta in zip(images, labels, indices.tolist(), metas):
             with amp(cfg, device):
-                s, _, hw = model(x[None].to(device))
+                s, g, hw = model(x[None].to(device))
             s = torch.nan_to_num(s, nan=0.0, posinf=30.0, neginf=-30.0)
             row = todo.iloc[ix]
-            z = float(lse_pool(s, cfg['lse_r'])[0])
+            z = float(image_logit(s, g, cfg)[0])
+            loc = {}
+            if cfg.get('head_mode') == 'gap_pix' and int(y) == 1 and str(row.branch).endswith('origBG'):
+                loc = localization_row(s[0].reshape(hw).float().cpu().numpy(), row, meta, cfg)
             zw = windowed_lse(s[0].reshape(hw), cfg['lse_r'], k)
             buffer.append(dict(sample_id=row.sample_id, coco_id=row.coco_id, branch=row.branch, label=int(y),
                                z=z, prob_fake=1 / (1 + math.exp(-z)), z_window=zw,
                                prob_fake_window=1 / (1 + math.exp(-zw)), **meta,
-                               **score_details(s[0], hw, cfg['lse_r'], meta.get('pad_right', 0), meta.get('pad_bottom', 0))))
+                               **score_details(s[0], hw, cfg['lse_r'], meta.get('pad_right', 0), meta.get('pad_bottom', 0)),
+                               **loc))
             smaps[row.sample_id.replace(':', '__')] = s[0].reshape(hw).cpu().numpy().astype(np.float16)
         if len(buffer) >= cfg['eval_save_every']:
             flush(); log(f'[eval_bfree] {part * cfg["eval_save_every"]:,}/{len(todo):,} new images')
@@ -829,6 +936,7 @@ def capd_main(config):
     if cfg['smoke']:
         cfg.update(epochs=1, save_every_steps=5, log_every_steps=1, warmup_steps=5, gap_warmup_steps=5,
                    eval_cases=['native', 'fake_jpeg96'], bfree_max_ids=cfg['bfree_max_ids'] or 8)
+    apply_head_mode(cfg)
     if not torch.cuda.is_available():
         raise RuntimeError('Needs a Kaggle GPU')
     device = torch.device('cuda')
@@ -870,7 +978,7 @@ def capd_main(config):
     write_json(folder / 'architecture.json', dict(
         backbone=cfg['backbone'], patch=backbone_spec(cfg)['patch'], trainable_parameters=n_train,
         total_parameters=sum(p.numel() for p in model.parameters()), lora_rank=cfg['lora_rank'],
-        lora_targets=list(model.backbone.lora_names), head_hidden=cfg['head_hidden'], lse_r=cfg['lse_r'],
+        lora_targets=list(model.backbone.lora_names), head_hidden=cfg['head_hidden'], lse_r=cfg['lse_r'], head_mode=cfg['head_mode'],
         geometry='GSD center crop <=560, replicate pad to patch multiple, no resize',
         signature=signature))
     log(f'[model] trainable params: {n_train:,}')

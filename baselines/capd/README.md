@@ -57,3 +57,13 @@ Code đã kiểm tra cú pháp và tên biến, và đối chiếu với source 
 - Checkpoint `ve_XXX.pt` / `best.pt` chỉ chứa LoRA + head (khoảng 26 MB).
 - Eval dùng `eval_capd_tn1_kaggle.ipynb` với `EVAL_RUN='b2_dinov3'` hoặc `'b1_clip'`.
 - Mọi file prediction có thêm `z_inner` (bỏ hàng/cột patch cuối) và `z_nopad` (bỏ patch có pad), để kiểm tra shortcut cạnh.
+
+## Ablation (15–16/11/2026)
+
+| Run | Notebook train | Thay đổi so với TN2 |
+|---|---|---|
+| A2 `b3_dinov3_gap` | `train_capd_bfree_gap_kaggle_v2245.ipynb` | Bỏ PatchHead + LSE + L_neg; z = Linear(GAP(tokens)), loss chỉ BCE (`head_mode='gap'`) |
+| C3 `b4_dinov3_nogap` | `train_capd_bfree_nogap_kaggle_v2300.ipynb` | Bỏ nhánh phụ GAP + Linear + L_gap (`head_mode='patch_nogap'`) |
+
+- Eval: `eval_capd_A2_kaggle_v0810.ipynb` (A2), hoặc `eval_capd_kaggle_v2300.ipynb` rồi đổi `EVAL_RUN`.
+- URL dataset/checkpoint của mọi thực nghiệm: `EXPERIMENT_DATA_URLS.md` ở thư mục gốc repo.

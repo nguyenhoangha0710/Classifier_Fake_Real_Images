@@ -30,7 +30,10 @@ CAPD_BFREE_DEFAULTS = dict(
     # ---- CAPD (identical to TN1) ----
     clip_model_id='openai/clip-vit-large-patch14', dinov3_weights=None, dinov3_repo=None,
     lora_rank=8, lora_alpha=8.0, head_hidden=256, lse_r=5.0,
+    head_mode='patch',  # 'gap_pix' = A2-pix (A2 + per-patch Linear + L_pix from the B-Free mask); 'patch_frozen' = A3 (frozen DINOv3, no LoRA, full CAPD head+loss); 'gap_frozen' = A1 (frozen DINOv3, no LoRA, GAP+Linear BCE); 'gap' = A2 (no PatchHead, BCE on GAP+Linear); 'patch_nogap' = C3 (no GAP branch, L_img + 0.5 L_neg)
     lambda_neg=0.5, lambda_gap_max=0.5, gap_warmup_steps=315,
+    # ---- A2-pix ('gap_pix'): per-patch BCE vs the official B-Free mask, class-balanced over the batch ----
+    lambda_pix=1.0, pix_pos_min=0.5,
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
     warmup_steps=500, grad_clip=None, precision='fp16', gradient_checkpointing=True, max_nonfinite=50,
     # ---- session ----
@@ -90,7 +93,31 @@ class CapdPairImages(Dataset):
         image = load_processed_crop(row['path'], self.cfg, params)      # GSD-P2: decode -> blur -> JPEG -> crop560
         x, geom = image_to_tensor(image, self.cfg)                      # CAPD: pad to patch multiple + normalize
         meta = dict(coco_id=row['coco_id'], **geom, **(params or {}))
+        if self.cfg.get('head_mode') == 'gap_pix':
+            meta['pix_target'], meta['mask_source'] = self.pixel_targets(i, row)
         return x, int(row['label']), i, meta
+
+    def pixel_targets(self, i, row):
+        """Per-patch targets from the official B-Free mask (mask/mask/<id>.png); fallback: |fake - real| > threshold
+        (the GSD-P2 audit rule). Blur/JPEG do not move pixels and B-Free 512 is not cropped, so the mask stays aligned."""
+        if int(row['label']) == 0:
+            with Image.open(row['path']) as im:
+                w, h = im.size
+            return patch_targets(patch_mask_fraction(np.zeros((h, w), bool), self.cfg), 0), 'real'
+        mp = bfree_mask_path(row['path'], row['coco_id'])
+        if mp is not None:
+            with Image.open(mp) as m:
+                mb = np.asarray(m.convert('L')) > 127
+            src = 'bfree_mask'
+        else:
+            real = self.rows[i - 1]
+            if real['coco_id'] != row['coco_id'] or int(real['label']) != 0:
+                raise RuntimeError('pair_rows order broken: cannot find the real image of a fake row')
+            with Image.open(real['path']) as a, Image.open(row['path']) as b:
+                ra, fb = np.asarray(a.convert('RGB'), np.int16), np.asarray(b.convert('RGB'), np.int16)
+            mb = np.abs(ra - fb).max(-1) > self.cfg['mask_diff_threshold']
+            src = 'diff_fallback'
+        return patch_targets(patch_mask_fraction(mb, self.cfg), 1, self.cfg['pix_pos_min']), src
 
 
 def capd_pair_loader(rows, batches, cfg, seed, mode, virtual_epoch=0):
@@ -152,15 +179,27 @@ def capd_eval_pairs(model, frame, cfg, seed, device, mode):
     batches = pair_batches(len(frame), cfg['pairs_per_batch'])
     z = np.full(len(rows), np.nan); zi = np.full(len(rows), np.nan)
     loss_sum, nonfinite, tick = 0.0, 0, time.monotonic()
+    pix = dict(auc=[], s_in=[], s_bg=[], s_real=[], iou=[], src={})
     for bi, (images, labels, indices, metas) in enumerate(capd_pair_loader(rows, batches, cfg, seed, mode)):
         check_pair_batch(rows, indices.tolist())
         for x, y, ix, meta in zip(images, labels, indices.tolist(), metas):
             with amp(cfg, device):
-                s, _, hw = model(x[None].to(device))
+                s, g, hw = model(x[None].to(device))
             if not torch.isfinite(s).all():
                 nonfinite += 1
                 s = torch.nan_to_num(s, nan=0.0, posinf=30.0, neginf=-30.0)
-            zz = lse_pool(s, cfg['lse_r'])[0]
+            zz = image_logit(s, g, cfg)[0]
+            if 'pix_target' in meta:
+                t = meta['pix_target'].reshape(-1); sm = s[0].float().cpu().numpy()
+                pix['src'][meta['mask_source']] = pix['src'].get(meta['mask_source'], 0) + 1
+                if int(y) == 0:
+                    pix['s_real'].append(float(sm[t == 0].mean()))
+                elif (t == 1).any() and (t == 0).any():
+                    pix['auc'].append(float(roc_auc_score(np.r_[np.ones((t == 1).sum()), np.zeros((t == 0).sum())],
+                                                          np.r_[sm[t == 1], sm[t == 0]])))
+                    pix['s_in'].append(float(sm[t == 1].mean())); pix['s_bg'].append(float(sm[t == 0].mean()))
+                    pred = sm > 0
+                    pix['iou'].append(float((pred & (t == 1)).sum() / max(1, ((pred | (t == 1)) & (t >= 0)).sum())))
             z[ix] = float(zz)
             zi[ix] = score_details(s[0], hw, cfg['lse_r'], meta['pad_right'], meta['pad_bottom'])['z_inner']
             loss_sum += float(F.binary_cross_entropy_with_logits(zz, y.float().to(device)))
@@ -168,7 +207,15 @@ def capd_eval_pairs(model, frame, cfg, seed, device, mode):
             log(f'[val:{mode}] batch {bi + 1}/{len(batches)}')
     if np.isnan(z).any():
         raise RuntimeError('Missing validation predictions')
-    return z, zi, loss_sum / len(rows), nonfinite, (time.monotonic() - tick) / len(rows)
+    pix_summary = None
+    if pix['src']:
+        pix_summary = dict(patch_auc=float(np.mean(pix['auc'])) if pix['auc'] else float('nan'),
+                           iou_at0=float(np.mean(pix['iou'])) if pix['iou'] else float('nan'),
+                           s_in_mask=float(np.mean(pix['s_in'])) if pix['s_in'] else float('nan'),
+                           s_background_fake=float(np.mean(pix['s_bg'])) if pix['s_bg'] else float('nan'),
+                           s_real=float(np.mean(pix['s_real'])) if pix['s_real'] else float('nan'),
+                           mask_source=pix['src'])
+    return z, zi, loss_sum / len(rows), nonfinite, (time.monotonic() - tick) / len(rows), pix_summary
 
 
 def sigmoid_np(z):
@@ -181,6 +228,7 @@ def capd_bfree_main(config):
     if cfg['smoke']:
         cfg = capd_bfree_smoke(cfg)
         cfg['output_root'] = cfg['output_root'].rstrip('/') + '_smoke'
+    apply_head_mode(cfg)
     validate_capd_bfree(cfg)
     if not torch.cuda.is_available():
         raise RuntimeError('Needs a Kaggle GPU')
@@ -191,6 +239,9 @@ def capd_bfree_main(config):
     root_out = Path(cfg['output_root']) / cfg['run_name']
     folder = root_out / f'seed{seed}'
     folder.mkdir(parents=True, exist_ok=True)
+    log(f"[{cfg['run_name']}] head_mode={cfg['head_mode']} lse_r={cfg['lse_r']} lambda_neg={cfg['lambda_neg']} "
+        f"lambda_gap_max={cfg['lambda_gap_max']}"
+        + (f" lambda_pix={cfg['lambda_pix']} pix_pos_min={cfg['pix_pos_min']}" if cfg['head_mode'] == 'gap_pix' else ''))
     log(f"[{cfg['run_name']}] CAPD-{cfg['backbone']} on B-Free {cfg['train_branch']} vs {cfg['real_folder']} "
         f"| GSD-P2 data protocol | smoke={cfg['smoke']}")
 
@@ -230,7 +281,7 @@ def capd_bfree_main(config):
     write_json(folder / 'architecture.json', dict(backbone=cfg['backbone'], patch=backbone_spec(cfg)['patch'],
                trainable_parameters=n_train, total_parameters=sum(p.numel() for p in model.parameters()),
                lora_rank=cfg['lora_rank'], lora_targets=list(model.backbone.lora_names),
-               head_hidden=cfg['head_hidden'], lse_r=cfg['lse_r'], signature=signature,
+               head_hidden=cfg['head_hidden'], lse_r=cfg['lse_r'], head_mode=cfg['head_mode'], signature=signature,
                geometry='B-Free 512, crop<=560, replicate pad to patch multiple (dinov3: none; clip: 518)'))
     log(f'[model] trainable params: {n_train:,}')
     params_lora, params_head = model.lora_parameters(), model.head_parameters()
@@ -288,19 +339,31 @@ def capd_bfree_main(config):
                 lam_gap = lambda_gap(cfg, st['global_step'])
                 n = len(images); n_real = int((labels == 0).sum())
                 optimizer.zero_grad(set_to_none=True)
-                parts = dict(l_img=0., l_neg=0., l_gap=0.)
+                parts = dict(l_img=0., l_neg=0., l_gap=0., l_pix=0.)
+                pix_mode = cfg['head_mode'] == 'gap_pix'
+                if pix_mode:   # class balance over the whole batch: 0.5 mean(BCE fake patches) + 0.5 mean(BCE real patches)
+                    n_pos = max(1, sum(int((m['pix_target'] == 1).sum()) for m in metas))
+                    n_neg = max(1, sum(int((m['pix_target'] == 0).sum()) for m in metas))
                 did_backward = False
-                for x, y in zip(images, labels):
+                for x, y, meta in zip(images, labels, metas):
                     yf = y.float().to(device)[None]
                     with amp(cfg, device):
                         s, g, hw = model(x[None].to(device))
-                    z = lse_pool(s, cfg['lse_r'])
+                    z = image_logit(s, g, cfg)
                     l_img = F.binary_cross_entropy_with_logits(z, yf)
                     l_gap = F.binary_cross_entropy_with_logits(g, yf)
                     l_neg = F.softplus(s).mean() if int(y) == 0 else s.sum() * 0.0
-                    loss = (l_img + lam_gap * l_gap) / n
-                    if n_real:
-                        loss = loss + cfg['lambda_neg'] * l_neg / n_real
+                    if pix_mode:
+                        t = torch.as_tensor(meta['pix_target'].reshape(-1), device=device).long()
+                        sp = s[0]
+                        l_pix = (F.softplus(-sp[t == 1]).sum() / (2 * n_pos)   # BCE(s, 1) on fake patches
+                                 + F.softplus(sp[t == 0]).sum() / (2 * n_neg))  # BCE(s, 0) on real patches
+                        loss = l_img / n + cfg['lambda_pix'] * l_pix
+                    else:
+                        l_pix = s.sum() * 0.0
+                        loss = (l_img + lam_gap * l_gap) / n
+                        if n_real:
+                            loss = loss + cfg['lambda_neg'] * l_neg / n_real
                     if not torch.isfinite(loss):
                         st['nonfinite'] += 1
                         if st['nonfinite'] > cfg['max_nonfinite']:
@@ -312,6 +375,7 @@ def capd_bfree_main(config):
                     parts['l_img'] += float(l_img.detach()) / n
                     parts['l_gap'] += float(l_gap.detach()) / n
                     parts['l_neg'] += float(l_neg.detach()) / max(n_real, 1)
+                    parts['l_pix'] += float(l_pix.detach())   # already normalized over the batch
                 st['step'] += 1; st['global_step'] += 1; st['images_seen'] += n
                 if not did_backward:
                     continue
@@ -321,11 +385,15 @@ def capd_bfree_main(config):
                 scaler.step(optimizer); scaler.update(); scheduler.step()
                 skipped = int(scaler.get_scale() < old)
                 r = st['run']
-                total = parts['l_img'] + lam_gap * parts['l_gap'] + cfg['lambda_neg'] * parts['l_neg']
+                if pix_mode:
+                    total = parts['l_img'] + cfg['lambda_pix'] * parts['l_pix']
+                else:
+                    total = parts['l_img'] + lam_gap * parts['l_gap'] + cfg['lambda_neg'] * parts['l_neg']
+                r['l_pix'] = r.get('l_pix', 0.) + parts['l_pix'] * n
                 r['loss'] += total * n; r['l_img'] += parts['l_img'] * n; r['l_neg'] += parts['l_neg'] * n
                 r['l_gap'] += parts['l_gap'] * n; r['images'] += n; r['skipped'] += skipped
                 step_rows.append(dict(ve=ve + 1, step=st['step'], global_step=st['global_step'], loss=total,
-                                      l_img=parts['l_img'], l_neg=parts['l_neg'], l_gap=parts['l_gap'],
+                                      l_img=parts['l_img'], l_neg=parts['l_neg'], l_gap=parts['l_gap'], l_pix=parts['l_pix'],
                                       lambda_gap=lam_gap, lr_lora=optimizer.param_groups[0]['lr'],
                                       lr_head=optimizer.param_groups[1]['lr'], grad_norm=gnorm,
                                       amp_scale=scaler.get_scale(), amp_skipped=skipped, nonfinite_total=st['nonfinite'],
@@ -335,7 +403,7 @@ def capd_bfree_main(config):
                     eta = (len(batches) - st['step']) * n * (time.monotonic() - tick) / max(1, r['images']) / 3600
                     log(f"[{cfg['run_name']} VE{ve + 1}] step {st['step']}/{len(batches)} "
                         f"loss={r['loss'] / r['images']:.4f} img={r['l_img'] / r['images']:.4f} "
-                        f"neg={r['l_neg'] / r['images']:.4f} gap={r['l_gap'] / r['images']:.4f} "
+                        f"neg={r['l_neg'] / r['images']:.4f} gap={r['l_gap'] / r['images']:.4f} pix={r.get('l_pix', 0.) / r['images']:.4f} "
                         f"lam_gap={lam_gap:.3f} gnorm={gnorm:.2f} vram={torch.cuda.max_memory_allocated() / 1e9:.1f}GB "
                         f"ETA {eta:.2f}h")
                     append_rows(folder / 'train_steps.csv', step_rows); step_rows = []
@@ -348,7 +416,7 @@ def capd_bfree_main(config):
         # ---- validation (GSD-P2 monitor) on the 2,000 fixed IDs
         summaries, vf = {}, val[['coco_id', 'mask_fraction', 'area_group']].copy()
         for mode in ('native', 'processed'):
-            z, zi, loss, nonf, spi = capd_eval_pairs(model, val, cfg, seed, device, mode)
+            z, zi, loss, nonf, spi, pixs = capd_eval_pairs(model, val, cfg, seed, device, mode)
             p, pi = sigmoid_np(z), sigmoid_np(zi)
             y = np.tile([0, 1], len(val))
             summaries[mode] = dict(loss=loss, nonfinite=nonf, sec_per_img=spi, **metric(y, p, cfg['threshold']),
@@ -357,6 +425,8 @@ def capd_bfree_main(config):
                                               balanced_accuracy=metric(y, pi, cfg['threshold'])['balanced_accuracy'],
                                               fake_recall=float((pi[1::2] >= cfg['threshold']).mean()),
                                               real_recall=float((pi[0::2] < cfg['threshold']).mean())))
+            if pixs is not None:
+                summaries[mode]['pix'] = pixs
             vf[f'z_real_{mode}'], vf[f'z_fake_{mode}'] = z[0::2], z[1::2]
             vf[f'z_inner_real_{mode}'], vf[f'z_inner_fake_{mode}'] = zi[0::2], zi[1::2]
         vloss = 0.5 * summaries['native']['loss'] + 0.5 * summaries['processed']['loss']
@@ -365,6 +435,7 @@ def capd_bfree_main(config):
         entry = dict(virtual_epoch=ve + 1, images_seen=st['images_seen'], val_loss=float(vloss),
                      train_loss=r['loss'] / max(1, r['images']), train_l_img=r['l_img'] / max(1, r['images']),
                      train_l_neg=r['l_neg'] / max(1, r['images']), train_l_gap=r['l_gap'] / max(1, r['images']),
+                     train_l_pix=r.get('l_pix', 0.) / max(1, r['images']),
                      amp_skipped=r['skipped'], val_native=summaries['native'], val_processed=summaries['processed'],
                      hours=elapsed_hours(), early_stopping=dict(stopper.state))
         st['history'].append(entry)
@@ -374,7 +445,8 @@ def capd_bfree_main(config):
                            **{k: x for k, x in e['val_' + v].items() if not isinstance(x, dict)},
                            **{f'area_{g}_fake_recall': e['val_' + v]['by_area'].get(g, {}).get('fake_recall')
                               for g in ('small', 'medium', 'large')},
-                           **{f'inner_{k}': x for k, x in e['val_' + v]['inner'].items()})
+                           **{f'inner_{k}': x for k, x in e['val_' + v]['inner'].items()},
+                           **{f'pix_{k}': x for k, x in e['val_' + v].get('pix', {}).items() if not isinstance(x, dict)})
                       for e in st['history'] for v in ('native', 'processed')]).to_csv(
             folder / 'validation_metrics.csv', index=False)
         n_, p_ = summaries['native'], summaries['processed']
@@ -382,6 +454,9 @@ def capd_bfree_main(config):
             f"fake_rec={n_['fake_recall']:.4f} (inner BA={n_['inner']['balanced_accuracy']:.4f}) | processed AUC={p_['auc']:.4f} "
             f"BA={p_['balanced_accuracy']:.4f} | area fake_rec processed "
             + ' '.join(f"{g}={p_['by_area'].get(g, {}).get('fake_recall', float('nan')):.3f}" for g in ('small', 'medium', 'large'))
+            + (f" | pix native AUC={n_['pix']['patch_auc']:.3f} IoU={n_['pix']['iou_at0']:.3f} s_in={n_['pix']['s_in_mask']:.2f} "
+               f"s_bg_fake={n_['pix']['s_background_fake']:.2f} s_real={n_['pix']['s_real']:.2f} src={n_['pix']['mask_source']}"
+               if 'pix' in n_ else '')
             + f' stop={stop}')
         payload = dict(model=state_of(model), epoch=ve + 1, virtual_epoch=ve + 1, val_loss=float(vloss),
                        validation=summaries, signature=signature, config=cfg, images_seen=st['images_seen'],

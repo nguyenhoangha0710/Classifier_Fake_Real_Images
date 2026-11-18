@@ -160,7 +160,8 @@ for run in RUNS:
             print(name, json.loads((folder / name).read_text()))
     if (folder / 'validation_metrics.csv').exists():
         v = pd.read_csv(folder / 'validation_metrics.csv')
-        print(v[['epoch', 'view', 'monitor_loss', 'auc', 'balanced_accuracy', 'fake_recall', 'real_recall']].to_string(index=False))
+        cols = [c for c in ('epoch', 've', 'view', 'monitor_loss', 'auc', 'balanced_accuracy', 'fake_recall', 'real_recall') if c in v]
+        print(v[cols].to_string(index=False))
     for f in (folder / 'tiny_eval' / 'metrics.csv', folder / 'bfree_eval' / 'metrics_bfree.csv'):
         if f.exists():
             m = pd.read_csv(f)
@@ -168,10 +169,17 @@ for run in RUNS:
             sel = m[m[key].isin(['pooled', 'macro'])] if key == 'generator' else m
             cols = [c for c in ('case', 'branch', 'pooling', 'auc', 'balanced_accuracy', 'fake_recall', 'real_recall', 'tpr_at_fpr5') if c in m]
             print(f.name); print(sel[cols].to_string(index=False))
+    # A2-pix: localization on origBG fakes (patch AUC inside B-Free mask vs real background)
+    pf = folder / 'bfree_eval' / 'predictions_bfree.csv'
+    if pf.exists():
+        p = pd.read_csv(pf)
+        if 'loc_auc' in p:
+            g = p[p.loc_auc.notna()].groupby('branch')[['loc_auc', 'loc_iou', 'loc_s_in', 'loc_s_bg']].agg(['mean', 'median'])
+            print('Localization (origBG fakes):'); print(g.round(3).to_string())
 '''
 
 
-NOTEBOOK_VERSION = '2026-11-01 08:40 (eval TN2 b2_dinov3)'
+NOTEBOOK_VERSION = '2026-11-18 10:05 (eval A2-pix b8_dinov3_gap_pix)'
 BANNER = f'print("=" * 60)\nprint("Nguyen Hoang Ha")\nprint("CAPD notebook version: {NOTEBOOK_VERSION}")\nprint("=" * 60)\n'
 
 
@@ -256,14 +264,30 @@ Chỉ copy `best.pt` (bỏ qua epoch_*.pt / last_state.pt); checkpoint cũ 1,2 G
         md('## Cấu hình — CHỈ SỬA Ở ĐÂY'),
         code('''
 SMOKE = False
-EVAL_RUN = 'b2_dinov3'            # 'b2_dinov3' (TN2 B-Free) hoặc 'r2_dinov3' / 'r1_clip' (TN1 Tiny)
-BACKBONE = {'r1_clip': 'clip', 'r2_dinov3': 'dinov3', 'b1_clip': 'clip', 'b2_dinov3': 'dinov3'}[EVAL_RUN]  # r*: TN1 (Tiny), b*: TN2 (B-Free)
+EVAL_RUN = 'b8_dinov3_gap_pix'     # 'b8_dinov3_gap_pix' (A2-pix: A2 + L_pix) | 'b7_clip_gap' (A2-CLIP: CLIP + LoRA + GAP) | 'b6_dinov3_patchfrozen' (A3 đóng băng + PatchHead) | 'b5_dinov3_frozen' (A1 DINOv3 đóng băng, không LoRA) | 'b3_dinov3_gap' (A2 bỏ PatchHead) | 'b4_dinov3_nogap' (C3) | 'b2_dinov3' (TN2) | 'r2_dinov3' / 'r1_clip' (TN1)
+BACKBONE = {'r1_clip': 'clip', 'r2_dinov3': 'dinov3', 'b1_clip': 'clip', 'b2_dinov3': 'dinov3', 'b3_dinov3_gap': 'dinov3', 'b4_dinov3_nogap': 'dinov3', 'b5_dinov3_frozen': 'dinov3', 'b6_dinov3_patchfrozen': 'dinov3', 'b7_clip_gap': 'clip', 'b8_dinov3_gap_pix': 'dinov3'}[EVAL_RUN]  # r*: TN1 (Tiny), b*: TN2 (B-Free)
+HEAD_MODE = ('gap_pix' if EVAL_RUN.endswith('_gap_pix') else 'patch_frozen' if EVAL_RUN.endswith('_patchfrozen') else 'gap_frozen' if EVAL_RUN.endswith('_frozen') else 'patch_nogap' if EVAL_RUN.endswith('_nogap')
+             else 'gap' if EVAL_RUN.endswith('_gap') else 'patch')  # A3 / A1 / C3 / A2 / CAPD
 TRAIN_OUTPUT = None               # None = tự tìm thư mục chứa <EVAL_RUN>/seed42/best.pt trong /kaggle/input
 MANIFEST_ROOT = '/kaggle/input/datasets/hadinho0710/mainfest-train-genimage'   # None = tự tìm
 
 from pathlib import Path
 for _ck in (Path('/kaggle/input/datasets/hadinho0710/checkpoin-capd-train-tiny/capd_tn1'),      # TN1 (r*)
-            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-bfree/capd_tn2')):  # TN2 (b*)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-bfree/capd_tn2'),   # TN2 (b2)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-gap/capd_tn2_gap'),   # A2 (b3_dinov3_gap)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-train-capd-not-patchhead/capd_tn2_gap'),  # A2 (dataset thật 16/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-nogap/capd_tn2_nogap'),  # C3 (b4_dinov3_nogap)
+            Path('/kaggle/input/datasets/hadinho0710/checkpoint-traincapd-no-gap/capd_tn2_nogap'),  # C3 (dataset thật 16/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-frozen/capd_tn2_frozen'),  # A1 (b5_dinov3_frozen, tên gợi ý)
+            Path('/kaggle/input/datasets/hadinho0710/checkpoint-train-cadp-frozen/capd_tn2_frozen'),  # A1 (dataset thật 16/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-patchfrozen/capd_tn2_patchfrozen'),  # A3 (b6_dinov3_patchfrozen, tên gợi ý)
+            Path('/kaggle/input/datasets/hoangha071005/check-point-train-capd-patchfrozen/capd_tn2_patchfrozen'),  # A3 (dataset thật 16/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-train-capd-clip-gap/capd_tn2_clip_gap'),  # A2-CLIP (b7_clip_gap, tên gợi ý)
+            Path('/kaggle/input/datasets/hoangha071005/check-point-train-capd-clip-gap/capd_tn2_clip_gap'),  # A2-CLIP (tên gợi ý)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-capd-clip-gap/capd_tn2_clip_gap'),  # A2-CLIP (dataset thật 17/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-capd-gap-pix/capd_tn2_gap_pix'),  # A2-pix (tên gợi ý)
+            Path('/kaggle/input/datasets/hoangha071005/check-point-capd-gap-pix/capd_tn2_gap_pix'),  # A2-pix (tên gợi ý)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-gap-fix/capd_tn2_gap_pix')):  # A2-pix (dataset thật 18/11)
     if TRAIN_OUTPUT is None and (_ck / EVAL_RUN / 'seed42' / 'best.pt').is_file():
         TRAIN_OUTPUT = str(_ck)
 if TRAIN_OUTPUT is None:
@@ -275,7 +299,7 @@ RESUME_FROM = TRAIN_OUTPUT
 
 # 1 model, 2 GPU: GPU 0 test Tiny 10 case, GPU 1 test B-Free valid (thư mục output riêng, không ghi đè nhau)
 COMMON = dict(resume_from=TRAIN_OUTPUT, manifest_root=MANIFEST_ROOT, smoke=SMOKE,
-              run_name=EVAL_RUN, backbone=BACKBONE, time_budget_hours=11.0)
+              run_name=EVAL_RUN, backbone=BACKBONE, head_mode=HEAD_MODE, time_budget_hours=11.0)
 RUNS = [
     dict(COMMON, gpu=0, job=f'{EVAL_RUN}_tiny',  modes=['eval_tiny'],  output_root='/kaggle/working/capd_eval_tiny'),
     dict(COMMON, gpu=1, job=f'{EVAL_RUN}_bfree', modes=['eval_bfree'], output_root='/kaggle/working/capd_eval_bfree'),
@@ -440,12 +464,246 @@ RUNS = [
     ])
 
 
+def tn2_gap_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Ablation A2 — bỏ PatchHead: DINOv3 + LoRA + GAP + Linear (train B-Free, giao thức GSD-P2)
+
+So với CAPD-TN2 (`b2_dinov3`) chỉ đổi phần sau backbone:
+- **Bỏ** PatchHead, gộp LSE, L_img (trên LSE), L_neg, lịch L_gap.
+- **Giữ** nhánh GAP: z = Linear(mean token patch). **Loss duy nhất: BCE(z, y)**.
+- Giữ nguyên: DINOv3 ViT-L/16 đóng băng + LoRA r=8, dữ liệu/split GSD-P2, batch 4 cặp, aug chung cặp,
+  LR LoRA 1e-4 / head 1e-3, warmup 500, 3 VE, early stopping, seed 42.
+- Khi test vẫn tính điểm từng patch s_i = w·t_i + b (chỉ để vẽ heatmap; mean(s_i) = z).
+
+Run: `b3_dinov3_gap`, output `/kaggle/working/capd_tn2_gap`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data`
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4**, **Internet ON**. `SMOKE=True` → Run All (kiểm tra `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_gap'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b3_dinov3_gap', backbone='dinov3', head_mode='gap'),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_gap'")
+            src = src.replace("# (Tùy chọn sau này) CAPD-CLIP trên GPU 1: dict(COMMON, gpu=1, run_name='b1_clip', backbone='clip')\n", '')
+            assert "head_mode='gap'" in src and 'capd_tn2_gap' in src
+            cells[i] = code(src)
+    return nb
+
+
+def tn2_nogap_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Ablation C3 — bỏ nhánh phụ GAP: CAPD không có GAP + Linear + L_gap (train B-Free, giao thức GSD-P2)
+
+So với CAPD-TN2 (`b2_dinov3`) chỉ bỏ:
+- nhánh phụ `gap_head` (GAP → Linear) và **L_gap** (trước đây 0,5 → 0 trong 315 bước đầu).
+
+Giữ nguyên: DINOv3 + LoRA r=8, **PatchHead + LSE r=5**, loss **L = L_img + 0,5·L_neg**, dữ liệu/split GSD-P2,
+batch 4 cặp, aug chung cặp, LR, 3 VE, early stopping, seed 42.
+
+Run: `b4_dinov3_nogap`, output `/kaggle/working/capd_tn2_nogap`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data`
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori`
+
+Settings: **GPU T4** (Import notebook xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All (kiểm tra `[exit] complete`) → `SMOKE=False` → Save & Run All.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_nogap'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b4_dinov3_nogap', backbone='dinov3', head_mode='patch_nogap'),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_nogap'")
+            assert "patch_nogap" in src and 'capd_tn2_nogap' in src
+            cells[i] = code(src)
+    return nb
+
+
+def tn2_frozen_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Ablation A1 — DINOv3 đóng băng, KHÔNG LoRA: GAP + Linear (linear probe), train B-Free, giao thức GSD-P2
+
+So với A2 (`b3_dinov3_gap`) chỉ đổi đúng một thứ: **bỏ LoRA**.
+- Backbone DINOv3 ViT-L/16 **đóng băng hoàn toàn** (chạy dưới `no_grad`, không gradient checkpointing).
+- Head: z = Linear(mean token patch), **loss duy nhất BCE(z, y)**. Số tham số train = 1.025 (Linear 1024→1).
+- Giữ nguyên: dữ liệu/split GSD-P2, batch 4 cặp, aug chung cặp, LR head 1e-3, warmup 500, 3 VE, early stopping, seed 42.
+- Trả lời: riêng đặc trưng DINOv3 làm được bao nhiêu; LoRA đóng góp bao nhiêu (A2 − A1).
+- Không cần lan gradient qua backbone nên nhanh hơn A2 (ước tính khoảng 3–4 h thay vì 7 h).
+
+Run: `b5_dinov3_frozen`, output `/kaggle/working/capd_tn2_frozen`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data`
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (Import notebook xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All (kiểm tra `[model] trainable params: 1,025` và `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_frozen'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b5_dinov3_frozen', backbone='dinov3', head_mode='gap_frozen'),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_frozen'")
+            src = src.replace("# (Tùy chọn sau này) CAPD-CLIP trên GPU 1: dict(COMMON, gpu=1, run_name='b1_clip', backbone='clip')\n", '')
+            assert "head_mode='gap_frozen'" in src and 'capd_tn2_frozen' in src
+            cells[i] = code(src)
+    return nb
+
+
+def tn2_patchfrozen_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Ablation A3 — DINOv3 đóng băng, KHÔNG LoRA + PatchHead + loss đầy đủ (train B-Free, giao thức GSD-P2)
+
+So với CAPD-TN2 (`b2_dinov3`) chỉ đổi đúng một thứ: **bỏ LoRA** (backbone đóng băng hoàn toàn, chạy dưới `no_grad`).
+- Giữ nguyên head + loss CAPD: PatchHead (LN → DWConv3×3 → GELU → 1×1 1024→256 → GELU → 1×1 → 1), gộp LSE r=5,
+  **L = L_img + 0,5·L_neg + L_gap** (warmup 0,5 → 0 trong 315 bước), nhánh phụ GAP + Linear.
+- Tham số train khoảng 0,28M (chỉ head).
+- Cùng A1 tạo bảng 2×2: {LoRA, không LoRA} × {GAP + BCE, PatchHead + loss đầy đủ} = {A2, CAPD, A1, A3}.
+- Chẩn đoán dồn biên: backbone đóng băng mà inner BA vẫn 50 → nguyên nhân ở head (DWConv đệm zero + LSE); không còn → do LoRA.
+
+Run: `b6_dinov3_patchfrozen`, output `/kaggle/working/capd_tn2_patchfrozen`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data`
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori`
+
+Settings: **GPU T4** (Import notebook xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All (kiểm tra `[model] trainable params` khoảng 0,28M và `[exit] complete`) → `SMOKE=False` → Save & Run All.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_patchfrozen'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b6_dinov3_patchfrozen', backbone='dinov3', head_mode='patch_frozen'),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_patchfrozen'")
+            assert "head_mode='patch_frozen'" in src and 'capd_tn2_patchfrozen' in src
+            cells[i] = code(src)
+    return nb
+
+
+def tn2_clip_gap_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Ablation A2-CLIP — CLIP ViT-L/14 + LoRA + GAP + Linear (train B-Free, giao thức GSD-P2)
+
+So với A2 (`b3_dinov3_gap`) chỉ đổi đúng một thứ: **backbone DINOv3 ViT-L/16 → CLIP ViT-L/14** (`openai/clip-vit-large-patch14`, cùng backbone với GSD-P2).
+- Giữ nguyên A2: backbone đóng băng + **LoRA r=8** (CLIP: q/k/v/out_proj, fc1, fc2 ở 24 lớp), z = Linear(mean token patch), **loss duy nhất BCE(z, y)**.
+- Dữ liệu/split GSD-P2, batch 4 cặp, aug chung cặp, LR LoRA 1e-4 / head 1e-3, warmup 500, 3 VE, early stopping, seed 42.
+- Hình học: ảnh 512 pad replicate phải/dưới lên **518** (bội 14, giống GSD), real và fake pad giống nhau. Lưới 37×37 = 1.369 token.
+- Đọc kết quả: so với A2 (DINOv3 + LoRA) và GSD-P2 (CLIP fine-tune toàn bộ):
+  - A2-CLIP ≈ A2 → lợi thế do LoRA (tinh chỉnh nhẹ), không phụ thuộc backbone.
+  - A2-CLIP ≈ GSD-P2 → lợi thế do DINOv3.
+- Chậm hơn A2 (nhiều token hơn), ước tính 8–10 h. Hết giờ thì resume.
+
+Run: `b7_clip_gap`, output `/kaggle/working/capd_tn2_clip_gap`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data`
+2. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+(Không cần `dinov3-weight`.)
+
+Settings: **GPU T4** (Import notebook xong phải chọn lại GPU), **Internet ON** (bắt buộc: tải CLIP từ HuggingFace).
+`SMOKE=True` → Run All (kiểm tra `[model] trainable params: 3,539,969` và `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_clip_gap'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b7_clip_gap', backbone='clip', head_mode='gap'),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_clip_gap'")
+            src = src.replace("# (Tùy chọn sau này) CAPD-CLIP trên GPU 1: dict(COMMON, gpu=1, run_name='b1_clip', backbone='clip')", '')
+            assert "backbone='clip', head_mode='gap'" in src and 'capd_tn2_clip_gap' in src
+            cells[i] = code(src)
+    return nb
+
+
+def tn2_gap_pix_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# A2-pix: DINOv3 + LoRA + GAP + Linear (như A2) **+ head patch + L_pix** (train B-Free, giao thức GSD-P2)
+
+So với A2 (`b3_dinov3_gap`) chỉ thêm:
+- **Head patch**: s_i = Linear_pix(t_i) cho từng token (lưới 32×32, mỗi ô 16×16 px) → bản đồ định vị.
+- **L_pix**: BCE từng patch so với **mask chính thức của B-Free** (`mask/mask/<id>.png`):
+  - ảnh real: mọi patch = 0;
+  - ảnh fake (origBG): patch có ≥ 50% pixel trong mask = 1, patch nằm hoàn toàn ngoài mask (nền real) = 0, patch ở mép = bỏ qua.
+  - Cân bằng lớp trên cả batch: L_pix = ½·mean BCE(patch fake) + ½·mean BCE(patch real).
+- **Loss**: L = BCE(z, y) + λ_pix·L_pix, λ_pix = 1. Ảnh z = Linear_img(GAP(token)) giữ y như A2 (head riêng, không lấy từ bản đồ patch).
+- Giữ nguyên: DINOv3 + LoRA r=8, dữ liệu / split GSD-P2, batch 4 cặp, aug chung cặp, LR, 3 VE, early stopping, seed 42.
+- Nếu không thấy file mask → dùng |fake − real| > 8 (luật audit GSD-P2); log validation in số ảnh theo nguồn mask (`src=`).
+- Validation in thêm: AUC patch (trong mask so với nền), IoU ở ngưỡng 0, điểm patch trong mask / nền ảnh fake / ảnh real.
+
+Run: `b8_dinov3_gap_pix`, output `/kaggle/working/capd_tn2_gap_pix`. Ước tính khoảng 7 h như A2.
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có thư mục `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori`
+
+Settings: **GPU T4** (Import notebook xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All, kiểm tra trong log: `head_mode=gap_pix ... lambda_pix=1.0`, `pix=` khác 0 trong dòng train, `src={'real': .., 'bfree_mask': ..}` ở dòng VE, và `[exit] complete` → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+''')
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("output_root='/kaggle/working/capd_tn2'", "output_root='/kaggle/working/capd_tn2_gap_pix'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b2_dinov3', backbone='dinov3'),",
+                              "dict(COMMON, gpu=0, run_name='b8_dinov3_gap_pix', backbone='dinov3', head_mode='gap_pix', lambda_pix=1.0),")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_tn2_gap_pix'")
+            src = src.replace("# (Tùy chọn sau này) CAPD-CLIP trên GPU 1: dict(COMMON, gpu=1, run_name='b1_clip', backbone='clip')", '')
+            src += """
+# Kiểm tra mask B-Free (L_pix cần mask/mask/<id>.png)
+from pathlib import Path as _P
+_m = next((p for p in (_P(BFREE_ROOT) / 'mask' / 'mask', _P(BFREE_ROOT) / 'mask') if p.is_dir()), None)
+print('Mask B-Free:', _m, '->', (len(list(_m.glob('*.png'))) if _m else 0), 'file' if _m else 'KHONG THAY -> dung |fake-real|>8')
+"""
+            assert "head_mode='gap_pix'" in src and 'capd_tn2_gap_pix' in src
+            cells[i] = code(src)
+    return nb
+
+
 def main():
     source = runtime_source()
     for name, nb in [('train_capd_tn1_kaggle.ipynb', train_notebook(source)),
                      ('eval_capd_tn1_kaggle.ipynb', eval_notebook(source)),
                      ('dinov3_download_kaggle.ipynb', dinov3_notebook()),
-                     ('train_capd_bfree_kaggle.ipynb', tn2_notebook(runtime_source(bfree=True)))]:
+                     ('train_capd_bfree_kaggle.ipynb', tn2_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_gap_kaggle.ipynb', tn2_gap_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_nogap_kaggle.ipynb', tn2_nogap_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_frozen_kaggle.ipynb', tn2_frozen_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_patchfrozen_kaggle.ipynb', tn2_patchfrozen_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_clip_gap_kaggle.ipynb', tn2_clip_gap_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_gap_pix_kaggle.ipynb', tn2_gap_pix_notebook(runtime_source(bfree=True)))]:
         (HERE / name).write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding='utf-8')
         print('wrote', HERE / name)
 
