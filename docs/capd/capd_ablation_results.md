@@ -405,3 +405,114 @@ Package chạy theo notebook `heatmap_gsdp2_kaggle_v1420` (ckpt `hoangha071005/c
 - AUC patch trung vị (20 ảnh; tỉ lệ ảnh có AUC > 0,5): samecat_origBG GSD 0,22 (10%) | CAPD 0,53 | A2 0,92 | A3 0,89 | A2-CLIP 0,08 | A2-pix 1,00 (95%). selfcond_origBG: GSD 0,44 (20%) | CAPD 0,61 | A2 0,41 | A3 0,78 | A2-CLIP 0,25 | A2-pix 1,00.
 - Accuracy ảnh (ngưỡng 0,5) trên 100 ID B-Free: real 1,00; samecat_origBG 1,00; selfcond 0,48; selfcond_origBG 0,43. Tiny 134 ảnh: GSD 111/134 so với A2-pix 121/134 (adm 15, biggan 13, glide 16, mj 17, sd15 18, vqdm 14/14, wukong 18 trên 20).
 - Kết luận: GSD-P2 là detector toàn ảnh. Ảnh inpaint đỏ đều cả ảnh (kể cả nền real), không định vị vùng sửa; selfcond gần như trắng/xanh, tức bỏ sót.
+
+## Bảng 13: A2-pix theo định dạng bảng chi tiết của chủ dự án (25/11)
+Nguồn: `hoangha071005/test-capd-a2pix` (`metrics_bfree.csv`, `tiny_eval/metrics.csv`, pooling `lse_full` = logit ảnh g của A2-pix). Precision / F1 tính từ tn / fp / fn / tp của từng case; "Mean case 1–5" = trung bình 5 nhánh đầu (bỏ diffcat_origBG) như bảng CAPD / GSD.
+- Tiny native (7.000 ảnh): BA 90,30; AUC 98,77; AP 99,01; recall fake / real 80,89 / 99,71; precision fake / real 99,65 / 83,91; F1 fake / real 89,29 / 91,13.
+- B-Free mean case 1–5: BA 95,96; AUC 99,50; AP 99,59; recall fake / real 92,14 / 99,78; precision fake / real 99,75 / 93,73; F1 fake / real 95,35 / 96,41. (6 nhánh: BA 96,61, AUC 99,58.)
+- Từng nhánh (BA / AUC / AP; recall fake; precision real): selfcond 96,04 / 99,85 / 99,86; 92,29; 92,83 · selfcond_origBG 84,23 / 97,66 / 98,08; 68,69; 76,12 · samecat 99,82 / 100 / 100; 99,86; 99,86 · samecat_origBG 99,87 / 100 / 100; 99,96; 99,96 · diffcat 99,84 / 100 / 100; 99,90; 99,90 · diffcat_origBG 99,86 / 100 / 100; 99,94; 99,94. Real recall 99,78 (precision fake 99,68–99,78).
+- Inner BA không áp dụng cho A2-pix: logit ảnh lấy từ GAP, không từ bản đồ patch (các cột lse_inner / lse_nopad trong metrics_bfree.csv là LSE trên bản đồ pix_head, không so được với Inner BA của các model khác).
+
+## Bảng 14: A2-pix theo kích thước DINOv3 (ViT-L/16 · ViT-B/16 · ViT-S/16), 26/11
+Nguồn test: ViT-L `hoangha071005/test-capd-a2pix`; ViT-B `hoangha071005/test-capda2pixel-vitb16-dino`; ViT-S `hadinho0710/test-capd-a2pix-vits`. Cùng A2-pix (LoRA r=8, GAP + BCE, pix_head + L_pix λ=1), cùng dữ liệu / split / LR / 3 VE, seed 42; chỉ đổi backbone. Ngưỡng FPR5 = phân vị 95% z của ảnh real trên val (native + processed) của VE best.
+
+| | ViT-L/16 | ViT-B/16 | ViT-S/16 |
+|---|--:|--:|--:|
+| Tham số backbone / train | 300M / 3,15M | 86M / 1,18M | 21M / 0,59M |
+| Thời gian train T4 · VE best | ~6,8 h · VE2 | 2,90 h · VE2 | 2,56 h · VE3 |
+| val_loss · val processed BA | 0,013 · 99,23 | 0,027 · 98,28 | 0,070 · 95,35 |
+| **B-Free macro AUC (6 nhánh)** | **0,9958** | **0,9958** | 0,9896 |
+| B-Free macro BA @0,5 → @FPR5 | **96,6 → 97,7** | 93,8 → 96,9 | 93,6 → 93,9 |
+| selfcond BA @0,5 / AUC | **96,0** / 0,9985 | 82,3 / 0,9924 | 82,2 / 0,9727 |
+| selfcond_origBG BA @0,5 / AUC / @FPR5 | 84,2 / 0,977 / **92,4** | 83,9 / **0,984** / 91,6 | **85,9** / 0,970 / 86,7 |
+| Real recall B-Free @0,5 | 99,78 | 99,77 | 98,47 |
+| **Tiny native AUC** | **0,988** | 0,956 | 0,886 |
+| Tiny native BA @0,5 → @FPR5 | **90,3 → 94,7** | 82,0 → 89,0 | 81,3 → 81,1 |
+| Tiny real recall @0,5 | 99,7 | 98,9 | **85,0** |
+| Tiny JPEG80 AUC / resize256 AUC | **0,986 / 0,971** | 0,928 / 0,907 | 0,814 / 0,776 |
+| Định vị samecat_origBG AUC / IoU@0 | **0,999 / 0,948** | 0,997 / 0,904 | 0,996 / 0,892 |
+| Định vị selfcond_origBG AUC / IoU@0 | 0,979 / 0,661 | **0,984 / 0,726** | 0,979 / 0,706 |
+| Định vị diffcat_origBG AUC / IoU@0 | 0,905 / **0,637** | 0,905 / 0,612 | 0,901 / 0,609 |
+
+Tiny 8 case (BA @0,5 / AUC): ViT-B native 82,0 / 0,956; fake JPEG96 81,7 / 0,959; JPEG90 81,7 / 0,946; JPEG80 80,4 / 0,928; resize256 67,3 / 0,907; resize560 80,5 / 0,974; blur 82,2 / 0,946; resize256 + JPEG96 68,0 / 0,904. ViT-S: 81,3 / 0,886; 80,1 / 0,879; 77,3 / 0,851; 74,0 / 0,814; 70,9 / 0,776; 77,7 / 0,921; 78,0 / 0,857; 69,6 / 0,764.
+Tiny native theo generator (BA / AUC) ViT-L · ViT-B · ViT-S: ADM 76,4/0,943 · 64,4/0,870 · 72,0/0,812; BigGAN 84,9/0,994 · 75,9/0,958 · 77,8/0,841; GLIDE 88,2/0,992 · 72,3/0,939 · 77,8/0,860; Midjourney 87,3/0,990 · 87,8/0,978 · 84,0/0,896; SD1.5 99,8/1,000 · 95,9/0,995 · 88,2/0,969; VQDM 95,9/0,999 · 80,4/0,963 · 77,7/0,844; Wukong 99,6/1,000 · 97,3/0,998 · 91,8/0,983.
+B-Free mean case 1–5 (định dạng Bảng 13), ViT-B / ViT-S: BA 92,64 / 92,53; AUC 99,50 / 98,76; AP 99,51 / 98,75; recall fake 85,51 / 86,60; recall real 99,77 / 98,47; precision fake 99,72 / 98,21; precision real 88,90 / 89,36; F1 fake 91,27 / 91,43; F1 real 93,61 / 93,35. Tiny native ViT-B / ViT-S: BA 82,00 / 81,33; AUC 95,58 / 88,63; AP 96,13 / 89,99; recall fake 65,06 / 77,69; recall real 98,94 / 84,97; precision fake 98,40 / 83,79; precision real 73,90 / 79,20; F1 fake 78,33 / 80,62; F1 real 84,61 / 81,98.
+
+**Kết luận:**
+1. **Trong miền (B-Free), ViT-B gần như bằng ViT-L:** AUC macro bằng nhau (0,9958); BA @0,5 thấp hơn 2,8 điểm chủ yếu do lệch ngưỡng ở nhánh sinh toàn phần selfcond (AUC 0,992 nhưng recall fake 65%); hiệu chỉnh ngưỡng FPR5 còn kém ViT-L 0,8 điểm (96,9 so với 97,7). ViT-S kém rõ hơn (AUC 0,990, BA hiệu chỉnh 93,9).
+2. **Ngoài miền (Tiny) và độ bền phụ thuộc mạnh vào kích thước:** AUC native 0,988 → 0,956 → 0,886; resize256 0,971 → 0,907 → 0,776; JPEG80 0,986 → 0,928 → 0,814. ViT-B vẫn hơn GSD-P2 ở resize / JPEG (0,907 / 0,928 so với 0,870 / 0,934 JPEG80 gần bằng) nhưng thua GSD-P2 ở Tiny native AUC (0,956 so với 0,978). ViT-S thua GSD-P2 ở mọi case Tiny.
+3. **ViT-S chấm nhầm ảnh real ngoài miền:** real recall Tiny 85% (z real trung bình −2,6 so với −5,7 trên B-Free real) và ngưỡng val FPR5 (−0,24) không chuyển được sang Tiny → đặc trưng ViT-S nhạy với khác biệt miền real (ImageNet JPEG so với COCO PNG).
+4. **Định vị gần như không phụ thuộc kích thước:** AUC patch samecat_origBG 0,999 / 0,997 / 0,996, selfcond_origBG 0,979 / 0,984 / 0,979, diffcat_origBG 0,905 / 0,905 / 0,901; IoU giảm nhẹ ở samecat_origBG (0,95 → 0,89) nhưng ViT-B / S còn cao hơn ở selfcond_origBG. → khả năng định vị đến từ giám sát L_pix, không từ dung lượng backbone.
+5. **Hàm ý:** giữ ViT-L làm mô hình chính (tổng quát + bền); ViT-B là phương án nhẹ (≈ 1/3,5 backbone, train 2,9 h) khi chỉ cần trong miền + định vị. Một seed; ViT-S best ở VE3 với val_loss vẫn giảm → có thể chưa hội tụ (LR giữ như ViT-L).
+
+## Bảng 15: A2-pix theo LoRA rank (r = 4 · 8 · 16), 27/11
+Nguồn test: r4 `hadinho0710/test-capd-a2pix-r4`; r8 `hoangha071005/test-capd-a2pix`; r16 `hoangha071005/test-capd-a2pix-r16`. Cùng A2-pix ViT-L/16 (GAP + BCE, pix_head + L_pix λ=1), cùng dữ liệu / split / LR / 3 VE, seed 42; chỉ đổi rank (alpha = rank, α/r = 1). LoRA trên 24 block × {qkv, proj, fc1, fc2} = 96 lớp; tham số LoRA = r × 393.216. Tiny dùng pooling `lse_full` (= logit ảnh g). Ngưỡng FPR5 τ = phân vị 95% z real trên val (native + processed) của VE best.
+
+| | r = 4 | r = 8 (chính) | r = 16 |
+|---|--:|--:|--:|
+| Tham số train | 1.574.914 | 3.147.778 | 6.293.506 |
+| Thời gian train T4 · VE best | 6,84 h · VE2 | ~6,8 h · VE2 | 7,15 h · VE2 |
+| val_loss · val processed BA | 0,0115 · 99,43 | 0,0132 · 99,23 | **0,0072 · 99,58** |
+| B-Free macro BA @0,5 / AUC (6 nhánh) | **96,63** / 0,9950 | 96,61 / 0,9958 | 95,77 / **0,9962** |
+| B-Free mean case 1–5: BA / AUC / AP | **95,99** / 99,41 / 99,52 | 95,96 / 99,50 / 99,59 | 94,95 / **99,54 / 99,61** |
+| Recall fake / real (mean 1–5) | **92,17** / 99,81 | 92,14 / 99,78 | 90,05 / **99,84** |
+| F1 fake / real (mean 1–5) | 95,27 / **96,50** | **95,35** / 96,41 | 94,12 / 95,55 |
+| selfcond BA / AUC | **97,51 / 0,9989** | 96,04 / 0,9985 | 92,50 / 0,9977 |
+| selfcond_origBG BA / AUC | 82,83 / 0,9714 | **84,23** / 0,9766 | 82,80 / **0,9794** |
+| samecat · samecat_origBG · diffcat · diffcat_origBG BA | 99,87 · 99,84 · 99,88 · 99,84 | 99,82 · 99,87 · 99,84 · 99,86 | 99,74 · 99,88 · 99,83 · 99,87 |
+| **Tiny native BA / AUC / AP** | **91,71** / 0,9908 / 0,9925 | 90,30 / 0,9877 / 0,9901 | 89,14 / **0,9919 / 0,9928** |
+| Tiny recall fake / real | **83,7** / 99,7 | 80,9 / 99,7 | 78,5 / **99,8** |
+| τ (FPR5) | −5,37 | −5,40 | −5,78 |
+| B-Free macro BA @FPR5 | 97,52 | **97,72** | 97,69 |
+| selfcond_origBG BA @FPR5 | 91,82 | 92,35 | **93,07** |
+| Tiny native · JPEG80 · resize256 BA @FPR5 | **95,00** · 91,87 · 91,10 | 94,73 · **92,74 · 92,20** | 94,64 · 91,94 · 87,99 |
+| Định vị samecat_origBG AUC / IoU@0 | 0,998 / 0,932 | 0,999 / 0,948 | 0,999 / **0,962** |
+| Định vị selfcond_origBG AUC / IoU@0 | 0,973 / 0,634 | **0,979 / 0,661** | 0,979 / 0,654 |
+| Định vị diffcat_origBG AUC / IoU@0 | 0,905 / 0,630 | 0,905 / 0,637 | 0,904 / **0,643** |
+
+Tiny 8 case (BA @0,5 / AUC), r4 · r8 · r16:
+- native 91,71 / 0,9908 · 90,30 / 0,9877 · 89,14 / 0,9919
+- fake JPEG96 91,57 / 0,9911 · 90,69 / 0,9882 · 89,66 / 0,9920
+- all JPEG90 91,94 / 0,9918 · 91,33 / 0,9886 · 90,27 / 0,9924
+- all JPEG80 90,46 / 0,9883 · 90,13 / 0,9856 · 89,69 / 0,9909
+- resize256 83,86 / 0,9724 · 81,80 / 0,9714 · 81,13 / 0,9745
+- resize560 91,70 / 0,9907 · 90,24 / 0,9891 · 88,49 / 0,9892
+- blur σ=1 91,66 / 0,9885 · 91,00 / 0,9853 · 90,09 / 0,9911
+- resize256 + JPEG96 83,91 / 0,9689 · 82,27 / 0,9679 · 81,69 / 0,9729
+
+Tiny native theo generator (BA / AUC), r4 · r8 · r16: ADM 77,6/0,957 · 76,4/0,943 · 74,1/0,968; BigGAN 87,8/0,995 · 84,9/0,994 · 86,5/0,997; GLIDE 91,1/0,996 · 88,2/0,992 · 86,6/0,995; Midjourney 87,9/0,993 · 87,3/0,990 · 80,8/0,986; SD1.5 99,9/1,000 · 99,8/1,000 · 99,5/1,000; VQDM 97,8/0,999 · 95,9/0,999 · 97,1/0,999; Wukong 99,9/1,000 · 99,6/1,000 · 99,4/1,000.
+
+B-Free mean case 1–5, precision fake / real: r4 99,78 / 93,94; r8 99,75 / 93,73; r16 99,82 / 92,17.
+
+### Paired bootstrap ΔAUC so với r8 [CI 95 %], p
+Tiny: 300 lần, phân tầng theo nhãn. B-Free: 200 lần, lấy mẫu theo coco_id.
+
+| Benchmark | r4 − r8 | r16 − r8 |
+|---|--:|--:|
+| Tiny native | +0,0031 [0,0023; 0,0040] p<0,003 | +0,0042 [0,0030; 0,0054] p<0,003 |
+| Tiny JPEG80 | +0,0027 [0,0019; 0,0039] p<0,003 | +0,0053 [0,0041; 0,0067] p<0,003 |
+| Tiny resize256 | +0,0010 [−0,0001; 0,0024] p=0,11 | +0,0031 [0,0020; 0,0044] p<0,003 |
+| B-Free selfcond | +0,0004 [0,0002; 0,0006] | −0,0009 [−0,0011; −0,0006] |
+| B-Free selfcond_origBG | −0,0052 [−0,0064; −0,0039] | +0,0029 [0,0017; 0,0041] |
+
+### Kết luận rank
+1. **Rank gần như không quan trọng:** mọi chênh AUC ≤ 0,005; BA sau hiệu chỉnh FPR5 bằng nhau trong khoảng 0,4 điểm (B-Free 97,5–97,7; Tiny native 94,6–95,0); định vị như nhau (samecat_origBG AUC 0,998–0,999).
+2. **r4 = r8 với một nửa tham số:** BA @0,5 tốt nhất (Tiny native 91,7, selfcond 97,5), AUC Tiny nhỉnh hơn r8 +0,003 (có ý nghĩa với mẫu test); chỉ kém ở selfcond_origBG (AUC −0,005).
+3. **r16 xếp hạng tốt nhất nhưng hiệu chỉnh kém hơn:** AUC Tiny cao nhất (+0,004 đến +0,005), val_loss thấp nhất; nhưng BA @0,5 giảm (selfcond 92,5, Tiny 89,1) vì điểm fake ngoài miền bị kéo xuống, và sau FPR5 resize256 kém rõ (88,0 so với 92,2) → τ = −5,78 chuyển sang miền resize kém hơn.
+4. Bootstrap chỉ phản ánh dao động mẫu test; mới một seed train, nên chênh khoảng 0,003–0,005 AUC chưa vượt được nhiễu seed. Cần `P0_s43` (r8, seed 43) để đối chiếu.
+5. **Hàm ý:** giữ **r8 làm cấu hình chính** (mọi bảng / heatmap đã dùng); báo cáo r4 như phương án nhẹ tương đương; câu cho paper: "A2-pix không nhạy với rank LoRA trong khoảng 4–16".
+
+### IoU định vị theo rank (27/11)
+Từ `predictions_bfree.csv` (cột `loc_iou`, IoU@0 trên lưới 32×32: patch dự đoán s > 0 so với patch mask ≥ 0,5, bỏ qua patch mép 0 < m < 0,5), 10.158 ảnh fake mỗi nhánh origBG. Bootstrap 2.000 lần cho Δ so với r8.
+
+| Nhánh | IoU r4 | IoU r8 | IoU r16 | Δ r4 − r8 [CI 95 %] | Δ r16 − r8 [CI 95 %] | % ảnh r16 > r8 |
+|---|--:|--:|--:|--:|--:|--:|
+| samecat_origBG (kiểu train) | 0,932 | 0,948 | **0,962** | −0,016 [−0,017; −0,016] | **+0,014** [0,013; 0,014] | 66 |
+| selfcond_origBG | 0,634 | **0,661** | 0,654 | −0,027 [−0,031; −0,023] | −0,007 [−0,012; −0,002] | 43 |
+| diffcat_origBG | 0,630 | 0,637 | **0,643** | −0,007 [−0,007; −0,006] | +0,006 [0,005; 0,007] | 59 |
+
+- Tỉ lệ ảnh IoU ≥ 0,5: samecat 99,7 / 99,9 / 99,9; selfcond 68,5 / 70,8 / 69,3; diffcat 76,6 / 77,7 / 78,7 (r4 / r8 / r16).
+- Theo diện tích mask (5–15 / 15–30 / > 30 %), samecat_origBG: r4 0,900 / 0,930 / 0,961; r8 0,922 / 0,947 / 0,972; r16 0,941 / 0,961 / 0,979 → rank cao giúp nhiều nhất ở mask nhỏ. selfcond_origBG mask > 30 %: r16 giảm (0,617 so với r8 0,684).
+- **Nhận xét:** trên kiểu dữ liệu train, IoU tăng đều theo rank (0,932 → 0,948 → 0,962, có ý nghĩa), khác với phân loại (rank gần như không ảnh hưởng). Trên nhánh chưa thấy, r8 ≈ r16, r4 kém nhất. Một seed.
+- **diffcat_origBG: IoU thấp một phần do ground truth.** Ảnh diffcat thay đổi cả pixel ngoài mask (276169: 11 % pixel ngoài mask đổi > 20, vùng đổi là một hình chữ nhật bao quanh vật); heatmap của cả 3 rank khoanh đúng vùng chữ nhật này, nên IoU so với mask đối tượng bị đánh giá thấp.
+- Hình: `baselines/capd/heatmap/rank_27-11/heatmap_rank_A2pix.png` (ảnh đầu vào, ground truth, heatmap r4 / r8 / r16; 6 ảnh có IoU gần trung vị mỗi nhánh, cả 3 rank đều dự đoán fake), bản `_kem_anh_that` thêm cột ảnh COCO gốc; `iou_rank_A2pix.png` (biểu đồ IoU). Dữ liệu `loc_iou_r4_r8_r16.csv`, bản đồ `smaps.npz`, script `render.py`, `chart.py`.

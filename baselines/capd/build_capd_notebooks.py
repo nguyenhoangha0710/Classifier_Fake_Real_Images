@@ -107,18 +107,34 @@ tiny = locate(D / 'yangsangtai/tiny-genimage', 'imagenet_ai_0424_sdv5',
 say(len(tiny) == 1, f'Tiny-GenImage: {[str(t) for t in tiny]}')
 
 # 4) DINOv3
-if any(r['backbone'] == 'dinov3' for r in RUNS):
+import os as _os
+_DPREFIX = {'dinov3': 'dinov3_vitl16', 'dinov3_b': 'dinov3_vitb16', 'dinov3_s': 'dinov3_vits16'}
+_DSIZE = {'dinov3': (1.0e9, 1.4e9), 'dinov3_b': (0.25e9, 0.5e9), 'dinov3_s': (0.05e9, 0.15e9)}
+def find_dinov3_pth(backbone, root='/kaggle/input', max_depth=6):
+    # Tìm dinov3_vit{l,b,s}16_pretrain_lvd1689m-*.pth (bỏ qua thư mục ảnh lớn của B-Free / Tiny)
+    pre, hits = _DPREFIX[backbone] + '_pretrain_lvd1689m', []
+    for dp, dirs, files in _os.walk(root):
+        depth = len(Path(dp).relative_to(root).parts)
+        dirs[:] = [d for d in dirs if depth < max_depth and not d.startswith(('SD2.1_', 'COCO_real', 'imagenet_', 'mask', 'nature', 'ai'))]
+        hits += [Path(dp) / f for f in files if f.startswith(pre) and f.endswith('.pth')]
+    return sorted(hits)
+if any(r['backbone'] in _DPREFIX for r in RUNS):
+    _bb = next(r['backbone'] for r in RUNS if r['backbone'] in _DPREFIX)
+    _DKNOWN = {'dinov3_b': '/kaggle/input/datasets/hoangha071005/dinov3-vitb16/dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth',
+               'dinov3_s': '/kaggle/input/datasets/hoangha071005/dinov3-vits16/dinov3_vits16_pretrain_lvd1689m-08c60483.pth'}
     W = 'dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth'
-    exact = locate(D / 'hadinho0710/dinov3-weight/dinov3' / W, W, lambda p: p if p.is_file() and p.name == W else None)
-    say(len(exact) == 1, f'DINOv3 weight: {[str(p) for p in exact]}')
+    exact = (locate(D / 'hadinho0710/dinov3-weight/dinov3' / W, W, lambda p: p if p.is_file() and p.name == W else None)
+             if _bb == 'dinov3' else ([p for p in [Path(_DKNOWN[_bb])] if p.is_file()] or find_dinov3_pth(_bb)))
+    say(len(exact) == 1, f'DINOv3 {_bb} weight: {[str(p) for p in exact]}')
     if exact:
-        say(1.0e9 < exact[0].stat().st_size < 1.4e9, f'DINOv3 size: {exact[0].stat().st_size / 1e9:.2f} GB (mong doi ~1.2)')
+        lo, hi = _DSIZE[_bb]
+        say(lo < exact[0].stat().st_size < hi, f'DINOv3 size: {exact[0].stat().st_size / 1e6:.0f} MB')
     repo = locate(D / 'hadinho0710/dinov3-weight/dinov3/dinov3_repo', 'backbones.py',
                   lambda p: (p if (p / 'dinov3/hub/backbones.py').is_file() else p.parent.parent.parent
                              if p.name == 'backbones.py' and p.parent.name == 'hub' and p.parent.parent.name == 'dinov3' else None))
     print(('OK   ' if repo else 'NOTE ') + f'DINOv3 repo: {[str(r) for r in repo]}' + ('' if repo else ' -> se git clone (can Internet ON)'))
     for r in RUNS:
-        if r['backbone'] == 'dinov3':
+        if r['backbone'] in _DPREFIX:
             r['dinov3_weights'] = str(exact[0]) if exact else None
             r['dinov3_repo'] = str(repo[0]) if repo else None
 
@@ -179,7 +195,7 @@ for run in RUNS:
 '''
 
 
-NOTEBOOK_VERSION = '2026-11-18 10:05 (eval A2-pix b8_dinov3_gap_pix)'
+NOTEBOOK_VERSION = '2026-11-27 16:45 (A2-pix ViT-L LoRA last-6 / last-12 blocks)'
 BANNER = f'print("=" * 60)\nprint("Nguyen Hoang Ha")\nprint("CAPD notebook version: {NOTEBOOK_VERSION}")\nprint("=" * 60)\n'
 
 
@@ -237,6 +253,16 @@ RUNS = [
     ])
 
 
+def eval_ablation_notebook(source):
+    nb = eval_notebook(source)
+    for c in nb['cells']:
+        src = ''.join(c['source'])
+        if "EVAL_RUN = 'b8_dinov3_gap_pix'" in src:
+            c['source'] = src.replace("EVAL_RUN = 'b8_dinov3_gap_pix'", "EVAL_RUN = 'p0_gap_pix_s43'").splitlines(keepends=True)
+            return nb
+    raise AssertionError('EVAL_RUN cell not found')
+
+
 def eval_notebook(source):
     return notebook([
         md('''
@@ -264,9 +290,10 @@ Chỉ copy `best.pt` (bỏ qua epoch_*.pt / last_state.pt); checkpoint cũ 1,2 G
         md('## Cấu hình — CHỈ SỬA Ở ĐÂY'),
         code('''
 SMOKE = False
-EVAL_RUN = 'b8_dinov3_gap_pix'     # 'b8_dinov3_gap_pix' (A2-pix: A2 + L_pix) | 'b7_clip_gap' (A2-CLIP: CLIP + LoRA + GAP) | 'b6_dinov3_patchfrozen' (A3 đóng băng + PatchHead) | 'b5_dinov3_frozen' (A1 DINOv3 đóng băng, không LoRA) | 'b3_dinov3_gap' (A2 bỏ PatchHead) | 'b4_dinov3_nogap' (C3) | 'b2_dinov3' (TN2) | 'r2_dinov3' / 'r1_clip' (TN1)
-BACKBONE = {'r1_clip': 'clip', 'r2_dinov3': 'dinov3', 'b1_clip': 'clip', 'b2_dinov3': 'dinov3', 'b3_dinov3_gap': 'dinov3', 'b4_dinov3_nogap': 'dinov3', 'b5_dinov3_frozen': 'dinov3', 'b6_dinov3_patchfrozen': 'dinov3', 'b7_clip_gap': 'clip', 'b8_dinov3_gap_pix': 'dinov3'}[EVAL_RUN]  # r*: TN1 (Tiny), b*: TN2 (B-Free)
-HEAD_MODE = ('gap_pix' if EVAL_RUN.endswith('_gap_pix') else 'patch_frozen' if EVAL_RUN.endswith('_patchfrozen') else 'gap_frozen' if EVAL_RUN.endswith('_frozen') else 'patch_nogap' if EVAL_RUN.endswith('_nogap')
+EVAL_RUN = 'b8_dinov3_gap_pix'     # Kích thước DINOv3 (26/11): 'b9_dinov3b_gap_pix' (ViT-B/16) | 'b10_dinov3s_gap_pix' (ViT-S/16). Ablation A2-pix (25/11): 'p0_gap_pix_s43' | 'p0_gap_pix_s44' | 'p1_gap_pix_frozen' | 'p2_gap_pix_lam025' | 'p2_gap_pix_lam05' | 'p2_gap_pix_lam2' | 'p3_gap_pix_diffmask' | 'p4_gap_pix_pos025' | 'p4_gap_pix_pos075' | 'p5_gap_pix_r4' | 'p5_gap_pix_r16'
+# Cũ: 'b8_dinov3_gap_pix' (A2-pix: A2 + L_pix) | 'b7_clip_gap' (A2-CLIP: CLIP + LoRA + GAP) | 'b6_dinov3_patchfrozen' (A3 đóng băng + PatchHead) | 'b5_dinov3_frozen' (A1 DINOv3 đóng băng, không LoRA) | 'b3_dinov3_gap' (A2 bỏ PatchHead) | 'b4_dinov3_nogap' (C3) | 'b2_dinov3' (TN2) | 'r2_dinov3' / 'r1_clip' (TN1)
+BACKBONE = 'dinov3' if EVAL_RUN.startswith('p') else {'b9_dinov3b_gap_pix': 'dinov3_b', 'b10_dinov3s_gap_pix': 'dinov3_s','r1_clip': 'clip', 'r2_dinov3': 'dinov3', 'b1_clip': 'clip', 'b2_dinov3': 'dinov3', 'b3_dinov3_gap': 'dinov3', 'b4_dinov3_nogap': 'dinov3', 'b5_dinov3_frozen': 'dinov3', 'b6_dinov3_patchfrozen': 'dinov3', 'b7_clip_gap': 'clip', 'b8_dinov3_gap_pix': 'dinov3'}[EVAL_RUN]  # r*: TN1 (Tiny), b*: TN2 (B-Free)
+HEAD_MODE = ('gap_pix' if '_gap_pix' in EVAL_RUN else 'patch_frozen' if EVAL_RUN.endswith('_patchfrozen') else 'gap_frozen' if EVAL_RUN.endswith('_frozen') else 'patch_nogap' if EVAL_RUN.endswith('_nogap')
              else 'gap' if EVAL_RUN.endswith('_gap') else 'patch')  # A3 / A1 / C3 / A2 / CAPD
 TRAIN_OUTPUT = None               # None = tự tìm thư mục chứa <EVAL_RUN>/seed42/best.pt trong /kaggle/input
 MANIFEST_ROOT = '/kaggle/input/datasets/hadinho0710/mainfest-train-genimage'   # None = tự tìm
@@ -287,7 +314,11 @@ for _ck in (Path('/kaggle/input/datasets/hadinho0710/checkpoin-capd-train-tiny/c
             Path('/kaggle/input/datasets/hadinho0710/check-point-capd-clip-gap/capd_tn2_clip_gap'),  # A2-CLIP (dataset thật 17/11)
             Path('/kaggle/input/datasets/hadinho0710/check-point-capd-gap-pix/capd_tn2_gap_pix'),  # A2-pix (tên gợi ý)
             Path('/kaggle/input/datasets/hoangha071005/check-point-capd-gap-pix/capd_tn2_gap_pix'),  # A2-pix (tên gợi ý)
-            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-gap-fix/capd_tn2_gap_pix')):  # A2-pix (dataset thật 18/11)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-gap-fix/capd_tn2_gap_pix'),  # A2-pix (dataset thật 18/11)
+            Path('/kaggle/input/datasets/hadinho0710/checkpoint-absolute-capdbfree-pix-vits-dino/capd_tn2_gap_pix_vits'),  # A2-pix ViT-S (26/11)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-absolute-capd-bree-pix-vitb16-dino/capd_tn2_gap_pix_vitb'),  # A2-pix ViT-B (26/11)
+            Path('/kaggle/input/datasets/hadinho0710/check-point-test-bfree-a2pix-r4/capd_a2pix_abl'),  # A2-pix LoRA r4 (27/11)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-bfree-a2pix-r16/capd_a2pix_abl')):  # A2-pix LoRA r16 (27/11)
     if TRAIN_OUTPUT is None and (_ck / EVAL_RUN / 'seed42' / 'best.pt').is_file():
         TRAIN_OUTPUT = str(_ck)
 if TRAIN_OUTPUT is None:
@@ -296,10 +327,16 @@ if TRAIN_OUTPUT is None:
     TRAIN_OUTPUT = str(hits[0]) if len(hits) == 1 else None
     print('best.pt tìm thấy:', [str(h) for h in hits])
 RESUME_FROM = TRAIN_OUTPUT
+# Ablation A2-pix: thông số kiến trúc phải giống lúc train (P1 không LoRA, P5 đổi rank). Seed / λ / mask không ảnh hưởng lúc test.
+EXTRA = {'p1_gap_pix_frozen': dict(frozen_backbone=True),
+         'p5_gap_pix_r4': dict(lora_rank=4, lora_alpha=4.0),
+         'p5_gap_pix_r16': dict(lora_rank=16, lora_alpha=16.0),
+         'p6_gap_pix_last6': dict(lora_last_n=6), 'p6_gap_pix_last12': dict(lora_last_n=12)}.get(EVAL_RUN, {})
+print('EVAL_RUN', EVAL_RUN, '| backbone', BACKBONE, '| head_mode', HEAD_MODE, '| extra', EXTRA, '| checkpoint', TRAIN_OUTPUT)
 
 # 1 model, 2 GPU: GPU 0 test Tiny 10 case, GPU 1 test B-Free valid (thư mục output riêng, không ghi đè nhau)
 COMMON = dict(resume_from=TRAIN_OUTPUT, manifest_root=MANIFEST_ROOT, smoke=SMOKE,
-              run_name=EVAL_RUN, backbone=BACKBONE, head_mode=HEAD_MODE, time_budget_hours=11.0)
+              run_name=EVAL_RUN, backbone=BACKBONE, head_mode=HEAD_MODE, time_budget_hours=11.0, **EXTRA)
 RUNS = [
     dict(COMMON, gpu=0, job=f'{EVAL_RUN}_tiny',  modes=['eval_tiny'],  output_root='/kaggle/working/capd_eval_tiny'),
     dict(COMMON, gpu=1, job=f'{EVAL_RUN}_bfree', modes=['eval_bfree'], output_root='/kaggle/working/capd_eval_bfree'),
@@ -376,10 +413,30 @@ say(torch.cuda.device_count() >= len(RUNS), f'GPU: {torch.cuda.device_count()} x
 bf = Path(BFREE_ROOT)
 say((bf / 'train_list.csv').is_file() and (bf / 'valid_list.csv').is_file() and (bf / 'COCO_real_512').is_dir(), f'B-Free: {bf}')
 say(any((bf / n / n).is_dir() or (bf / n).is_dir() for n in ['SD2.1_inpainted_samecat_origBG']), 'B-Free co nhanh SD2.1_inpainted_samecat_origBG')
-if any(r['backbone'] == 'dinov3' for r in RUNS):
-    w, repo = Path(DINOV3_WEIGHTS), Path(DINOV3_REPO)
-    say(w.is_file() and 1.0e9 < w.stat().st_size < 1.4e9, f'DINOv3 weight: {w}')
-    say((repo / 'dinov3/hub/backbones.py').is_file(), f'DINOv3 repo: {repo}')
+import os as _os
+_DPREFIX = {'dinov3': 'dinov3_vitl16', 'dinov3_b': 'dinov3_vitb16', 'dinov3_s': 'dinov3_vits16'}
+_DSIZE = {'dinov3': (1.0e9, 1.4e9), 'dinov3_b': (0.25e9, 0.5e9), 'dinov3_s': (0.05e9, 0.15e9)}
+def find_dinov3_pth(backbone, root='/kaggle/input', max_depth=6):
+    # Tìm dinov3_vit{l,b,s}16_pretrain_lvd1689m-*.pth (bỏ qua thư mục ảnh lớn của B-Free / Tiny)
+    pre, hits = _DPREFIX[backbone] + '_pretrain_lvd1689m', []
+    for dp, dirs, files in _os.walk(root):
+        depth = len(Path(dp).relative_to(root).parts)
+        dirs[:] = [d for d in dirs if depth < max_depth and not d.startswith(('SD2.1_', 'COCO_real', 'imagenet_', 'mask', 'nature', 'ai'))]
+        hits += [Path(dp) / f for f in files if f.startswith(pre) and f.endswith('.pth')]
+    return sorted(hits)
+for r in RUNS:
+    if r['backbone'] in _DPREFIX:
+        w = Path(r['dinov3_weights']) if r.get('dinov3_weights') else None
+        if w is None or not w.is_file():
+            hits = find_dinov3_pth(r['backbone'])
+            w = hits[0] if len(hits) == 1 else None
+            say(w is not None, f"DINOv3 {r['backbone']} weight ({_DPREFIX[r['backbone']]}*.pth): {[str(h) for h in hits]}")
+        lo, hi = _DSIZE[r['backbone']]
+        say(w is not None and w.name.startswith(_DPREFIX[r['backbone']]) and lo < w.stat().st_size < hi,
+            f"DINOv3 {r['backbone']} weight: {w} ({w.stat().st_size / 1e6:.0f} MB)" if w else 'DINOv3 weight: KHONG THAY')
+        r['dinov3_weights'] = str(w) if w else None
+        repo = Path(r['dinov3_repo'] or DINOV3_REPO)
+        say((repo / 'dinov3/hub/backbones.py').is_file(), f'DINOv3 repo: {repo}')
 g = Path(GSD_OUTPUT) if GSD_OUTPUT else None
 if g and (g / 'audit_train.csv').is_file() and (g / 'split_summary.json').is_file():
     s = json.loads((g / 'split_summary.json').read_text())
@@ -692,10 +749,365 @@ print('Mask B-Free:', _m, '->', (len(list(_m.glob('*.png'))) if _m else 0), 'fil
     return nb
 
 
+A2PIX_VARIANTS = r"""
+# VARIANT -> (run_name, thay đổi so với A2-pix gốc b8_dinov3_gap_pix). Mọi thứ khác giữ nguyên A2-pix.
+VARIANTS = {
+    'P0_s43':      ('p0_gap_pix_s43',      dict(train_seed=43)),                    # lặp lại A2-pix, seed train 43
+    'P0_s44':      ('p0_gap_pix_s44',      dict(train_seed=44)),                    # lặp lại A2-pix, seed train 44
+    'P1_frozen':   ('p1_gap_pix_frozen',   dict(frozen_backbone=True)),             # A1-pix: DINOv3 đóng băng, không LoRA, + L_pix
+    'P2_lam025':   ('p2_gap_pix_lam025',   dict(lambda_pix=0.25)),
+    'P2_lam05':    ('p2_gap_pix_lam05',    dict(lambda_pix=0.5)),
+    'P2_lam2':     ('p2_gap_pix_lam2',     dict(lambda_pix=2.0)),
+    'P3_diffmask': ('p3_gap_pix_diffmask', dict(pix_mask_source='diff')),           # nhãn patch từ |fake - real| > 8, không dùng mask B-Free
+    'P4_pos025':   ('p4_gap_pix_pos025',   dict(pix_pos_min=0.25)),
+    'P4_pos075':   ('p4_gap_pix_pos075',   dict(pix_pos_min=0.75)),
+    'P5_r4':       ('p5_gap_pix_r4',       dict(lora_rank=4, lora_alpha=4.0)),
+    'P5_r16':      ('p5_gap_pix_r16',      dict(lora_rank=16, lora_alpha=16.0)),
+    'P6_last6':    ('p6_gap_pix_last6',    dict(lora_last_n=6)),                    # LoRA r=8 chỉ trên 6 block cuối (19–24)
+    'P6_last12':   ('p6_gap_pix_last12',   dict(lora_last_n=12)),                   # LoRA r=8 chỉ trên 12 block cuối (13–24)
+}
+"""
+
+
+def tn2_a2pix_ablation_notebook(source):
+    nb = tn2_notebook(source)
+    cells = nb['cells']
+    cells[0] = md('''
+# Cắt tỉa quanh A2-pix (model chính): P0–P5 — train B-Free, giao thức GSD-P2
+
+A2-pix gốc (`b8_dinov3_gap_pix`): DINOv3 ViT-L/16 + LoRA r=8, ảnh z = Linear(GAP(token)) + BCE,
+bản đồ patch s_i = Linear_pix(t_i) + **L_pix** (mask B-Free chính thức, patch ≥ 50% mask = 1, nền = 0, cân bằng lớp), λ_pix = 1.
+
+Chọn thí nghiệm bằng `VARIANT` (1 tên → GPU 0; danh sách 2 tên → GPU 0 và GPU 1 chạy song song trên **T4 x2**):
+
+| VARIANT | run_name | Thay đổi | Câu hỏi | Thời gian T4 |
+|---|---|---|---|--:|
+| `P0_s43`, `P0_s44` | `p0_gap_pix_s43/_s44` | seed train 43/44 (khởi tạo LoRA/head, aug, thứ tự ID trong VE); split + val giữ seed 42 | Kết quả có ổn định qua seed? | ~7 h |
+| `P1_frozen` | `p1_gap_pix_frozen` | DINOv3 đóng băng, không LoRA (A1 + L_pix) | L_pix có cần LoRA mới định vị được? | ~3–4 h |
+| `P2_lam025/05/2` | `p2_gap_pix_lam…` | λ_pix = 0,25 / 0,5 / 2 | Độ nhạy trọng số loss | ~7 h |
+| `P3_diffmask` | `p3_gap_pix_diffmask` | nhãn patch từ \\|fake − real\\| > 8 thay vì mask chính thức | Có cần mask chuẩn không? | ~7–8 h |
+| `P4_pos025/075` | `p4_gap_pix_pos…` | ngưỡng gán patch dương 0,25 / 0,75 (mặc định 0,5) | Cách gán nhãn patch ở mép | ~7 h |
+| `P5_r4/r16` | `p5_gap_pix_r4/_r16` | LoRA rank 4 / 16 (alpha = rank) | Cần bao nhiêu tham số? | ~6–8 h |
+
+Thứ tự đề xuất: `['P0_s43', 'P0_s44']` (T4 x2) → `P1_frozen` → `P3_diffmask` → P2 / P4 / P5.
+Output: `/kaggle/working/capd_a2pix_abl/<run_name>/seed42/best.pt` (thư mục `seed42` = seed của split GSD-P2; seed train ghi trong log / `config.json`).
+Test: notebook `eval_capd_A2pix_ablation_kaggle_*.ipynb`, đặt `EVAL_RUN = '<run_name>'`.
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có thư mục `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (x2 nếu chạy 2 variant), **Internet ON**. Import notebook xong phải chọn lại GPU.
+`SMOKE=True` → Run All (log phải có `train_seed=…`, `frozen_backbone=…`, `pix=` khác 0, `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Hết giờ (`paused_time_budget`): Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại với cùng `VARIANT`.
+''')
+    done = False
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            head, _, _ = src.partition('COMMON = dict(')
+            head = head.replace("SMOKE = True                      # True: chạy thử 64 ID; False: train thật",
+                                "SMOKE = True                      # True: chạy thử 64 ID; False: train thật\n"
+                                "VARIANT = ['P0_s43', 'P0_s44']    # 1 tên (GPU 0) hoặc 2 tên (GPU 0 + GPU 1, cần T4 x2). Xem bảng ở đầu notebook")
+            head = head.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2'", "'/kaggle/input/<output-phien-truoc>/capd_a2pix_abl'")
+            assert 'VARIANT' in head and 'capd_a2pix_abl' in head
+            src = head + A2PIX_VARIANTS.strip('\n') + """
+
+_names = [VARIANT] if isinstance(VARIANT, str) else list(VARIANT)
+assert 1 <= len(_names) <= 2 and all(n in VARIANTS for n in _names), f'VARIANT không hợp lệ: {_names}'
+COMMON = dict(task='bfree_train', output_root='/kaggle/working/capd_a2pix_abl', resume_from=RESUME_FROM, smoke=SMOKE,
+              bfree_root=BFREE_ROOT, gsd_output_dir=GSD_OUTPUT, dinov3_weights=DINOV3_WEIGHTS, dinov3_repo=DINOV3_REPO,
+              time_budget_hours=10.8, backbone='dinov3', head_mode='gap_pix', lambda_pix=1.0)
+RUNS = [dict(COMMON, gpu=g, run_name=VARIANTS[n][0], **VARIANTS[n][1]) for g, n in enumerate(_names)]
+for g, n in enumerate(_names):
+    print(f'GPU {g}: {n} -> run_name={VARIANTS[n][0]}, thay đổi={VARIANTS[n][1]}')
+
+# Kiểm tra mask B-Free (L_pix cần mask/mask/<id>.png; P3 không cần)
+from pathlib import Path as _P
+_m = next((p for p in (_P(BFREE_ROOT) / 'mask' / 'mask', _P(BFREE_ROOT) / 'mask') if p.is_dir()), None)
+print('Mask B-Free:', _m, '->', (len(list(_m.glob('*.png'))) if _m else 0), 'file' if _m else 'KHONG THAY -> dung |fake-real|>8')
+"""
+            cells[i] = code(src)
+            done = True
+    assert done
+    return nb
+
+
+DINO_SIZES = {
+    'b': dict(ds='hoangha071005/dinov3-vitb16', file='dinov3_vitb16_pretrain_lvd1689m-73cec8be.pth', backbone='dinov3_b', run='b9_dinov3b_gap_pix', out='capd_tn2_gap_pix_vitb', name='ViT-B/16', ctor='dinov3_vitb16',
+              params='86M', dim=768, depth=12, trainable='1.181.186 (LoRA 1.179.648 + 2 head × 769)', hours='~3–4 h', size='~0,34 GB'),
+    's': dict(ds='hoangha071005/dinov3-vits16', file='dinov3_vits16_pretrain_lvd1689m-08c60483.pth', backbone='dinov3_s', run='b10_dinov3s_gap_pix', out='capd_tn2_gap_pix_vits', name='ViT-S/16', ctor='dinov3_vits16',
+              params='21M', dim=384, depth=12, trainable='590.594 (LoRA 589.824 + 2 head × 385)', hours='~2–3 h', size='~0,09 GB'),
+}
+
+
+def tn2_gap_pix_size_notebook(source, size):
+    v = DINO_SIZES[size]
+    nb = tn2_gap_pix_notebook(source)
+    cells = nb['cells']
+    cells[0] = md(f'''
+# A2-pix với DINOv3 **{v["name"]}** (so sánh kích thước DINOv3) — train B-Free, giao thức GSD-P2
+
+**Giữ nguyên A2-pix** (`b8_dinov3_gap_pix`), chỉ đổi backbone DINOv3 ViT-L/16 (300M) → **DINOv3 {v["name"]}** ({v["params"]},
+dim {v["dim"]}, {v["depth"]} block; cùng patch 16, RoPE, 4 register token, cùng dữ liệu pretrain LVD-1689M):
+- LoRA r=8, alpha 8 trên qkv / proj / fc1 / fc2 của mọi block ({v["depth"]} × 4 = {v["depth"] * 4} lớp).
+- Ảnh: z = Linear_img(GAP(token)) + BCE; bản đồ patch s_i = Linear_pix(t_i) + L_pix (mask B-Free chính thức, ≥ 50% = 1,
+  nền = 0, cân bằng lớp), λ_pix = 1. Lưới 32×32 (ảnh 512, patch 16) như ViT-L.
+- Giữ nguyên dữ liệu / split GSD-P2, batch 4 cặp, aug chung cặp, LR (LoRA 1e-4, head 1e-3), warmup, 3 VE, early stopping, seed 42.
+- Tham số train {v["trainable"]}. Ước tính {v["hours"]} trên T4.
+
+Run: `{v["run"]}`, output `/kaggle/working/{v["out"]}`.
+Test: `eval_capd_A2pix_dino_sizes_kaggle_*.ipynb` với `EVAL_RUN = '{v["run"]}'` (cần cùng file weight {v["name"]}).
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có thư mục `mask/mask`)
+2. **`{v["ds"]}`** (file `{v["file"]}`, {v["size"]}; phải để **Private** theo DINOv3 License).
+   Path: `/kaggle/input/datasets/{v["ds"]}/{v["file"]}`. Nếu Kaggle mount khác path này, notebook tự tìm file trong `/kaggle/input`.
+3. `hadinho0710/dinov3-weight` (private; chỉ để lấy thư mục `dinov3_repo`. Không có thì bật Internet để git clone)
+4. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (Import xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All. Kiểm tra log: `backbone={v["backbone"]}`, `LoRA ... {v["depth"] * 4}`, `[model] trainable params`,
+`pix=` khác 0, `[exit] complete` → `SMOKE=False` → Save & Run All. Hết giờ: Add output làm Input, điền `RESUME_FROM`, chạy lại.
+''')
+    done = False
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if src.lstrip().startswith('SMOKE = True'):
+            src = src.replace("DINOV3_WEIGHTS = '/kaggle/input/datasets/hadinho0710/dinov3-weight/dinov3/dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth'",
+                              f"DINOV3_WEIGHTS = '/kaggle/input/datasets/{v['ds']}/{v['file']}'   # {v['name']}; sai path -> preflight tự tìm trong /kaggle/input")
+            src = src.replace("output_root='/kaggle/working/capd_tn2_gap_pix'", f"output_root='/kaggle/working/{v['out']}'")
+            src = src.replace("'/kaggle/input/<output-phien-truoc>/capd_tn2_gap_pix'", f"'/kaggle/input/<output-phien-truoc>/{v['out']}'")
+            src = src.replace("dict(COMMON, gpu=0, run_name='b8_dinov3_gap_pix', backbone='dinov3', head_mode='gap_pix', lambda_pix=1.0),",
+                              f"dict(COMMON, gpu=0, run_name='{v['run']}', backbone='{v['backbone']}', head_mode='gap_pix', lambda_pix=1.0),")
+            assert f"backbone='{v['backbone']}'" in src and v['out'] in src and v['file'] in src
+            cells[i] = code(src)
+            done = True
+    assert done
+    return nb
+
+
+def eval_dino_sizes_notebook(source):
+    nb = eval_notebook(source)
+    for c in nb['cells']:
+        src = ''.join(c['source'])
+        if "EVAL_RUN = 'b8_dinov3_gap_pix'" in src:
+            c['source'] = src.replace("EVAL_RUN = 'b8_dinov3_gap_pix'", "EVAL_RUN = 'b9_dinov3b_gap_pix'").splitlines(keepends=True)
+            return nb
+    raise AssertionError('EVAL_RUN cell not found')
+
+
+DOWNLOAD_BS_INTRO = '''
+# Tải DINOv3 ViT-B/16 và ViT-S/16 → dataset Kaggle **Private**
+
+DINOv3 dùng giấy phép DINOv3 License: dataset phải để **Private**. Link tải trong email Meta là link cá nhân có chữ ký,
+không chia sẻ / không commit lên git.
+1. Settings: **Internet ON** (không cần GPU).
+2. Dán link file `dinov3_vitb16_pretrain_lvd1689m-*.pth` vào `URL_VITB`, link `dinov3_vits16_pretrain_lvd1689m-*.pth` vào `URL_VITS`
+   (để trống cái không cần).
+3. Run All. Kiểm tra: ViT-B khoảng 0,34 GB, ViT-S khoảng 0,09 GB, load `strict=True` OK, in `patch tokens (1, 196, 768)` / `(1, 196, 384)`.
+4. Save Version → tab **Output** → **New Dataset** (ví dụ `dinov3-weight-vitb-vits`) → **Private** → Create.
+'''
+
+DOWNLOAD_BS_CODE = r'''
+URL_VITB = "DAN_LINK_VITB16_VAO_DAY"
+URL_VITS = "DAN_LINK_VITS16_VAO_DAY"
+
+import re, subprocess, sys, torch
+from pathlib import Path
+from urllib.parse import urlparse
+out = Path('/kaggle/working/dinov3'); out.mkdir(parents=True, exist_ok=True)
+repo = out / 'dinov3_repo'
+if not (repo / 'dinov3/hub/backbones.py').is_file():
+    subprocess.run(['git', 'clone', '--depth', '1', 'https://github.com/facebookresearch/dinov3', str(repo)], check=True)
+sys.path.insert(0, str(repo))
+import dinov3.hub.backbones as hub
+for url, ctor, dim in [(URL_VITB, 'dinov3_vitb16', 768), (URL_VITS, 'dinov3_vits16', 384)]:
+    if not url.startswith('http'):
+        print('bo qua', ctor); continue
+    name = Path(urlparse(url).path).name
+    assert re.fullmatch(ctor + r'_pretrain_lvd1689m-[0-9a-f]{8}\.pth', name), f'link khong phai {ctor}: {name}'
+    pth = out / name
+    if not pth.is_file():
+        subprocess.run(['wget', '-q', '-O', str(pth), url], check=True)
+    print(name, f'{pth.stat().st_size / 1e6:.0f} MB')
+    m = getattr(hub, ctor)(pretrained=False)
+    m.load_state_dict(torch.load(pth, map_location='cpu', weights_only=True), strict=True)
+    with torch.no_grad():
+        t = m.forward_features(torch.zeros(1, 3, 224, 224))['x_norm_patchtokens']
+    print(ctor, 'patch tokens', tuple(t.shape)); assert t.shape[-1] == dim
+print(sorted(p.name for p in out.iterdir()))
+'''
+
+
+def download_bs_notebook():
+    return notebook([md(DOWNLOAD_BS_INTRO), code(DOWNLOAD_BS_CODE)])
+
+
+def eval_size_notebook(source, size):
+    v = dict(DINO_SIZES[size], ck={'s': 'hadinho0710/checkpoint-absolute-capdbfree-pix-vits-dino',
+                                   'b': 'hoangha071005/checkpoint-absolute-capd-bree-pix-vitb16-dino'}[size],
+             est={'s': 'B-Free khoảng 1 h, Tiny khoảng 30 phút', 'b': 'B-Free khoảng 1–1,5 h, Tiny khoảng 40 phút'}[size],
+             tag={'s': 'vits', 'b': 'vitb'}[size])
+    nb = eval_notebook(source)
+    nb['cells'][0] = md(f"""
+# Test A2-pix DINOv3 **{v['name']}** (`{v['run']}`): Tiny 10 case + B-Free valid 6 nhánh
+
+Cùng giao thức với test A2-pix ViT-L (`hoangha071005/test-capd-a2pix`): GPU 0 test Tiny (`/kaggle/working/capd_eval_tiny`),
+GPU 1 test B-Free valid (`/kaggle/working/capd_eval_bfree`). Kết quả cùng định dạng → ghép thẳng vào bảng so sánh ViT-L / ViT-B / ViT-S.
+- Tiny: native, png_roundtrip, fake_jpeg96, all_jpeg96/90/80, resize_square256/560, blur_sigma1, resize256_jpeg96.
+- B-Free valid: 10.304 ID × (1 real + 6 nhánh fake), ảnh nguyên 512; có thêm cột định vị (loc_auc / loc_iou) cho ảnh fake origBG.
+
+## Input cần Add (6)
+| Input | Vì sao |
+|---|---|
+| `{v['ck']}` | checkpoint: `{v['out']}/{v['run']}/seed42/best.pt` |
+| `{v['ds']}` | weight `{v['file']}` (để **Private**) |
+| `hadinho0710/dinov3-weight` | chỉ lấy code `dinov3/dinov3_repo` |
+| `baopv051/b-free-training-data` | B-Free valid + `mask/mask` |
+| `yangsangtai/tiny-genimage` | Tiny-GenImage |
+| `hadinho0710/mainfest-train-genimage` | split Tiny test 7.000 ảnh (GSD seed 42) |
+
+Settings: **GPU T4 x2** (Import xong phải chọn lại GPU), **Internet ON**.
+Chạy: `SMOKE=True` → Run All (vài phút, cả hai log có `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Ước tính: {v['est']}.
+Xong: Save Version → Output → New Dataset (gợi ý `test-capd-a2pix-{v['tag']}`, Public được: output không chứa weight DINOv3).
+""")
+    for c in nb['cells']:
+        src = ''.join(c['source'])
+        if "EVAL_RUN = 'b8_dinov3_gap_pix'" in src:
+            src = src.replace("SMOKE = False", "SMOKE = True                       # True: chạy thử; False: test đầy đủ", 1)
+            c['source'] = src.replace("EVAL_RUN = 'b8_dinov3_gap_pix'", f"EVAL_RUN = '{v['run']}'").splitlines(keepends=True)
+            assert f"EVAL_RUN = '{v['run']}'" in ''.join(c['source']) and 'SMOKE = True' in ''.join(c['source'])
+            return nb
+    raise AssertionError('EVAL_RUN cell not found')
+
+
+def eval_vits_notebook(source):
+    return eval_size_notebook(source, 's')
+
+
+def tn2_rank_notebook(source, rank):
+    """A2-pix ViT-L/16, chỉ đổi LoRA rank (alpha = rank) — bản 1 variant cố định."""
+    name = f'P5_r{rank}'
+    nb = tn2_a2pix_ablation_notebook(source)
+    cells = nb['cells']
+    cells[0] = md(f"""
+# A2-pix DINOv3 ViT-L/16 — **LoRA rank {rank}** (alpha {rank}) · run `p5_gap_pix_r{rank}`
+
+Giữ nguyên A2-pix (`b8_dinov3_gap_pix`, rank 8): DINOv3 ViT-L/16, LoRA trên qkv / proj / fc1 / fc2 của 24 block,
+z = Linear(GAP) + BCE, pix_head + L_pix (mask B-Free, λ = 1), cùng dữ liệu / split GSD-P2, LR (LoRA 1e-4, head 1e-3), warmup 500, 3 VE, seed 42.
+**Chỉ đổi rank {rank}, alpha = {rank}** → hệ số alpha/r = 1 như rank 8 (chỉ đổi dung lượng, không đổi LR hiệu dụng).
+
+Output: `/kaggle/working/capd_a2pix_abl/p5_gap_pix_r{rank}/seed42/best.pt`. Ước tính ~7 h trên T4.
+Test: `eval_capd_A2pix_ablation_kaggle_*.ipynb` với `EVAL_RUN = 'p5_gap_pix_r{rank}'` (notebook tự đặt lora_rank / lora_alpha = {rank}).
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private; weight ViT-L + `dinov3_repo`)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (Import xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All (log phải có `lora_rank={rank}`, `[model] trainable params`, `pix=` khác 0, `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+""")
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if "VARIANT = ['P0_s43', 'P0_s44']" in src:
+            src = src.replace("VARIANT = ['P0_s43', 'P0_s44']    # 1 tên (GPU 0) hoặc 2 tên (GPU 0 + GPU 1, cần T4 x2). Xem bảng ở đầu notebook",
+                              f"VARIANT = '{name}'               # LoRA rank {rank}, alpha {rank} (có thể đổi thành ['P5_r4', 'P5_r16'] để chạy 2 rank trên T4 x2)")
+            assert f"VARIANT = '{name}'" in src
+            cells[i] = code(src)
+            return nb
+    raise AssertionError('VARIANT cell not found')
+
+
+def tn2_lastn_notebook(source, n):
+    """A2-pix ViT-L/16 r=8, LoRA chỉ trên n block cuối (lora_last_n = n)."""
+    name, run, first = f'P6_last{n}', f'p6_gap_pix_last{n}', 24 - n + 1
+    n_train = n * 131072 + 2050   # r=8: 131.072 tham số LoRA / block ViT-L + gap_head + pix_head
+    nb = tn2_a2pix_ablation_notebook(source)
+    cells = nb['cells']
+    cells[0] = md(f"""
+# A2-pix DINOv3 ViT-L/16 — **LoRA chỉ trên {n} block cuối** (block {first}–24) · run `{run}`
+
+Giữ nguyên A2-pix (`b8_dinov3_gap_pix`): DINOv3 ViT-L/16, **LoRA r = 8 (alpha 8)** trên qkv / proj / fc1 / fc2,
+z = Linear(GAP) + BCE, pix_head + L_pix (mask B-Free, λ = 1), cùng dữ liệu / split GSD-P2, LR (LoRA 1e-4, head 1e-3), warmup 500, 3 VE, seed 42.
+
+**Chỉ đổi:** LoRA gắn vào block {first}–24 (`lora_last_n = {n}`); block 1–{first - 1} giữ nguyên DINOv3 gốc và chạy dưới `no_grad`
+(không lưu activation, gradient không đi ngược qua) → train nhanh hơn, ít VRAM hơn.
+
+Tham số train: **{n_train:,}** (bản 24 block: 3,147,778). Ước tính T4: {'~3–4 h' if n == 6 else '~4,5–5,5 h'}.
+Output: `/kaggle/working/capd_a2pix_abl/{run}/seed42/best.pt`.
+Test: notebook eval A2-pix bản mới (có `lora_last_n`), `EVAL_RUN = '{run}'`. **Notebook eval cũ không load được checkpoint này.**
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private; weight ViT-L + `dinov3_repo`)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (Import xong phải chọn lại GPU), **Internet ON**. Chạy cả hai bản cùng lúc trên T4 x2: đặt `VARIANT = ['P6_last6', 'P6_last12']`.
+`SMOKE=True` → Run All. Log phải có `lora_last_n={n}`, `[model] trainable params: {n_train:,}`, `pix=` khác 0, `[exit] complete` → `SMOKE=False` → Save & Run All.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại.
+""")
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if "VARIANT = ['P0_s43', 'P0_s44']" in src:
+            src = src.replace("VARIANT = ['P0_s43', 'P0_s44']    # 1 tên (GPU 0) hoặc 2 tên (GPU 0 + GPU 1, cần T4 x2). Xem bảng ở đầu notebook",
+                              f"VARIANT = '{name}'            # LoRA r=8 chỉ trên {n} block cuối (đổi thành ['P6_last6', 'P6_last12'] để chạy cả hai trên T4 x2)")
+            assert f"VARIANT = '{name}'" in src and "'P6_last6'" in src
+            cells[i] = code(src)
+            return nb
+    raise AssertionError('VARIANT cell not found')
+
+
+def eval_rank_notebook(source, rank):
+    ck = {4: 'hadinho0710/check-point-test-bfree-a2pix-r4', 16: 'hoangha071005/checkpoint-capd-bfree-a2pix-r16'}[rank]
+    run = f'p5_gap_pix_r{rank}'
+    nb = eval_notebook(source)
+    nb['cells'][0] = md(f"""
+# Test A2-pix ViT-L/16 **LoRA rank {rank}** (`{run}`): Tiny 10 case + B-Free valid 6 nhánh
+
+Cùng giao thức với test A2-pix rank 8 (`hoangha071005/test-capd-a2pix`): GPU 0 test Tiny (`/kaggle/working/capd_eval_tiny`),
+GPU 1 test B-Free valid (`/kaggle/working/capd_eval_bfree`). Notebook tự đặt `lora_rank = lora_alpha = {rank}` khi load checkpoint.
+- Tiny: native, png_roundtrip, fake_jpeg96, all_jpeg96/90/80, resize_square256/560, blur_sigma1, resize256_jpeg96.
+- B-Free valid: 10.304 ID × (1 real + 6 nhánh fake), ảnh nguyên 512; có cột định vị (loc_auc / loc_iou) cho ảnh fake origBG.
+
+## Input cần Add (5)
+| Input | Vì sao |
+|---|---|
+| `{ck}` | checkpoint: `capd_a2pix_abl/{run}/seed42/best.pt` |
+| `hadinho0710/dinov3-weight` | weight DINOv3 ViT-L/16 + `dinov3_repo` (để **Private**) |
+| `baopv051/b-free-training-data` | B-Free valid + `mask/mask` |
+| `yangsangtai/tiny-genimage` | Tiny-GenImage |
+| `hadinho0710/mainfest-train-genimage` | split Tiny test 7.000 ảnh (GSD seed 42) |
+
+Settings: **GPU T4 x2** (Import xong phải chọn lại GPU), **Internet ON**.
+Chạy: `SMOKE=True` → Run All (vài phút, cả hai log có `[exit] complete`) → `SMOKE=False` → Save & Run All.
+Ước tính như rank 8: B-Free khoảng 2,2 h, Tiny khoảng 1 h.
+Xong: Save Version → Output → New Dataset (gợi ý `test-capd-a2pix-r{rank}`, Public được: output không chứa weight DINOv3).
+""")
+    for c in nb['cells']:
+        src = ''.join(c['source'])
+        if "EVAL_RUN = 'b8_dinov3_gap_pix'" in src:
+            src = src.replace("SMOKE = False", "SMOKE = True                       # True: chạy thử; False: test đầy đủ", 1)
+            c['source'] = src.replace("EVAL_RUN = 'b8_dinov3_gap_pix'", f"EVAL_RUN = '{run}'").splitlines(keepends=True)
+            assert f"EVAL_RUN = '{run}'" in ''.join(c['source']) and 'SMOKE = True' in ''.join(c['source'])
+            return nb
+    raise AssertionError('EVAL_RUN cell not found')
+
+
 def main():
     source = runtime_source()
     for name, nb in [('train_capd_tn1_kaggle.ipynb', train_notebook(source)),
                      ('eval_capd_tn1_kaggle.ipynb', eval_notebook(source)),
+                     ('eval_capd_A2pix_ablation_kaggle.ipynb', eval_ablation_notebook(source)),
+                     ('eval_capd_A2pix_dino_sizes_kaggle.ipynb', eval_dino_sizes_notebook(source)),
+                     ('eval_capd_A2pix_vits_kaggle.ipynb', eval_vits_notebook(source)),
+                     ('eval_capd_A2pix_vitb_kaggle.ipynb', eval_size_notebook(source, 'b')),
+                     ('eval_capd_A2pix_r4_kaggle.ipynb', eval_rank_notebook(source, 4)),
+                     ('eval_capd_A2pix_r16_kaggle.ipynb', eval_rank_notebook(source, 16)),
                      ('dinov3_download_kaggle.ipynb', dinov3_notebook()),
                      ('train_capd_bfree_kaggle.ipynb', tn2_notebook(runtime_source(bfree=True))),
                      ('train_capd_bfree_gap_kaggle.ipynb', tn2_gap_notebook(runtime_source(bfree=True))),
@@ -703,7 +1115,15 @@ def main():
                      ('train_capd_bfree_frozen_kaggle.ipynb', tn2_frozen_notebook(runtime_source(bfree=True))),
                      ('train_capd_bfree_patchfrozen_kaggle.ipynb', tn2_patchfrozen_notebook(runtime_source(bfree=True))),
                      ('train_capd_bfree_clip_gap_kaggle.ipynb', tn2_clip_gap_notebook(runtime_source(bfree=True))),
-                     ('train_capd_bfree_gap_pix_kaggle.ipynb', tn2_gap_pix_notebook(runtime_source(bfree=True)))]:
+                     ('train_capd_bfree_gap_pix_kaggle.ipynb', tn2_gap_pix_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_a2pix_ablation_kaggle.ipynb', tn2_a2pix_ablation_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_a2pix_r4_kaggle.ipynb', tn2_rank_notebook(runtime_source(bfree=True), 4)),
+                     ('train_capd_bfree_a2pix_r16_kaggle.ipynb', tn2_rank_notebook(runtime_source(bfree=True), 16)),
+                     ('train_capd_bfree_a2pix_last6_kaggle.ipynb', tn2_lastn_notebook(runtime_source(bfree=True), 6)),
+                     ('train_capd_bfree_a2pix_last12_kaggle.ipynb', tn2_lastn_notebook(runtime_source(bfree=True), 12)),
+                     ('train_capd_bfree_gap_pix_vitb_kaggle.ipynb', tn2_gap_pix_size_notebook(runtime_source(bfree=True), 'b')),
+                     ('train_capd_bfree_gap_pix_vits_kaggle.ipynb', tn2_gap_pix_size_notebook(runtime_source(bfree=True), 's')),
+                     ('dinov3_download_vitb_vits_kaggle.ipynb', download_bs_notebook())]:
         (HERE / name).write_text(json.dumps(nb, indent=1, ensure_ascii=False), encoding='utf-8')
         print('wrote', HERE / name)
 

@@ -34,6 +34,11 @@ CAPD_BFREE_DEFAULTS = dict(
     lambda_neg=0.5, lambda_gap_max=0.5, gap_warmup_steps=315,
     # ---- A2-pix ('gap_pix'): per-patch BCE vs the official B-Free mask, class-balanced over the batch ----
     lambda_pix=1.0, pix_pos_min=0.5,
+    pix_mask_source='bfree_mask',   # 'bfree_mask' = official mask/mask/<id>.png; 'diff' = |fake - real| > mask_diff_threshold (P3)
+    frozen_backbone=False,          # True = no LoRA, backbone under no_grad (P1: A1-pix = gap_pix + frozen)
+    lora_last_n=0,                  # 0 = LoRA on all blocks; n > 0 = LoRA only on the last n blocks (P6)
+    train_seed=None,                # None = seed (42). Seed study (P0): model init + augmentation draws + ID order inside
+                                    # each VE change; split / validation IDs / validation processing stay seed 42 (GSD-P2).
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
     warmup_steps=500, grad_clip=None, precision='fp16', gradient_checkpointing=True, max_nonfinite=50,
     # ---- session ----
@@ -66,6 +71,14 @@ def validate_capd_bfree(cfg):
         raise ValueError('val_ids and ve_ids must be multiples of pairs_per_batch')
     if cfg['precision'] not in ('fp16', 'fp32'):
         raise ValueError('T4: precision fp16 or fp32')
+    if cfg['pix_mask_source'] not in ('bfree_mask', 'diff'):
+        raise ValueError("pix_mask_source must be 'bfree_mask' or 'diff'")
+    if not isinstance(cfg['lora_last_n'], int) or cfg['lora_last_n'] < 0:
+        raise ValueError('lora_last_n must be an int >= 0 (0 = all blocks)')
+    if cfg['train_seed'] is not None and not isinstance(cfg['train_seed'], int):
+        raise ValueError('train_seed must be an int or None')
+    if cfg['head_mode'] != 'gap_pix' and (cfg['pix_mask_source'] != 'bfree_mask'):
+        raise ValueError('pix_mask_source only applies to head_mode=gap_pix')
     gsd = dict(BFREE_TRAIN_DEFAULTS)
     for k in GSD_P2_DATA_KEYS + ('jpeg_probability', 'jpeg_train_quality', 'jpeg_subsampling', 'blur_probability',
                                  'blur_sigma', 'validation_processing_seed', 'patience', 'min_delta',
@@ -104,7 +117,7 @@ class CapdPairImages(Dataset):
             with Image.open(row['path']) as im:
                 w, h = im.size
             return patch_targets(patch_mask_fraction(np.zeros((h, w), bool), self.cfg), 0), 'real'
-        mp = bfree_mask_path(row['path'], row['coco_id'])
+        mp = bfree_mask_path(row['path'], row['coco_id']) if self.cfg.get('pix_mask_source', 'bfree_mask') == 'bfree_mask' else None
         if mp is not None:
             with Image.open(mp) as m:
                 mb = np.asarray(m.convert('L')) > 127
@@ -116,7 +129,7 @@ class CapdPairImages(Dataset):
             with Image.open(real['path']) as a, Image.open(row['path']) as b:
                 ra, fb = np.asarray(a.convert('RGB'), np.int16), np.asarray(b.convert('RGB'), np.int16)
             mb = np.abs(ra - fb).max(-1) > self.cfg['mask_diff_threshold']
-            src = 'diff_fallback'
+            src = 'diff' if self.cfg.get('pix_mask_source') == 'diff' else 'diff_fallback'
         return patch_targets(patch_mask_fraction(mb, self.cfg), 1, self.cfg['pix_pos_min']), src
 
 
@@ -236,12 +249,16 @@ def capd_bfree_main(config):
     torch.backends.cuda.matmul.allow_tf32 = False
     torch.backends.cudnn.allow_tf32 = False
     seed = cfg['seed']
+    tseed = seed if cfg['train_seed'] is None else int(cfg['train_seed'])
     root_out = Path(cfg['output_root']) / cfg['run_name']
     folder = root_out / f'seed{seed}'
     folder.mkdir(parents=True, exist_ok=True)
     log(f"[{cfg['run_name']}] head_mode={cfg['head_mode']} lse_r={cfg['lse_r']} lambda_neg={cfg['lambda_neg']} "
         f"lambda_gap_max={cfg['lambda_gap_max']}"
-        + (f" lambda_pix={cfg['lambda_pix']} pix_pos_min={cfg['pix_pos_min']}" if cfg['head_mode'] == 'gap_pix' else ''))
+        + (f" lambda_pix={cfg['lambda_pix']} pix_pos_min={cfg['pix_pos_min']} pix_mask_source={cfg['pix_mask_source']}"
+           if cfg['head_mode'] == 'gap_pix' else '')
+        + f" frozen_backbone={cfg['frozen_backbone']} lora_rank={cfg['lora_rank']} lora_last_n={cfg['lora_last_n'] or 'all'}"
+          f" train_seed={tseed} (split seed {seed})")
     log(f"[{cfg['run_name']}] CAPD-{cfg['backbone']} on B-Free {cfg['train_branch']} vs {cfg['real_folder']} "
         f"| GSD-P2 data protocol | smoke={cfg['smoke']}")
 
@@ -268,19 +285,21 @@ def capd_bfree_main(config):
     if not cfg['smoke']:
         split_check = compare_with_gsd_split(split_summary, gsd_dir)
         write_json(folder / 'split_vs_gsd.json', dict(gsd_dir=gsd_dir, identical=split_check))
-    stable = {k: v for k, v in cfg.items() if k not in CAPD_BFREE_VOLATILE}
+    stable = {k: v for k, v in cfg.items() if k not in CAPD_BFREE_VOLATILE and not (k == 'lora_last_n' and not v)}
     signature = sha(dict(config=stable, val=split_summary['validation_order_hash'],
                          train=split_summary['train_order_hash'], lists=[meta['train_list_md5'], meta['valid_list_md5']]))
     n_ve = split_summary['virtual_epochs']
     write_json(root_out / 'config.json', cfg)
 
-    # ---- model / optimizer (identical to TN1)
-    seed_all(seed)
+    # ---- model / optimizer (identical to TN1); train_seed only changes init / aug draws / order inside a VE
+    seed_all(tseed)
     model = CAPD(cfg).to(device)
     n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
     write_json(folder / 'architecture.json', dict(backbone=cfg['backbone'], patch=backbone_spec(cfg)['patch'],
                trainable_parameters=n_train, total_parameters=sum(p.numel() for p in model.parameters()),
-               lora_rank=cfg['lora_rank'], lora_targets=list(model.backbone.lora_names),
+               lora_rank=cfg['lora_rank'], lora_targets=list(model.backbone.lora_names), lora_last_n=cfg['lora_last_n'],
+               lora_blocks=(list(range(model.backbone.depth - cfg['lora_last_n'], model.backbone.depth))
+                            if cfg['lora_last_n'] else 'all'),
                head_hidden=cfg['head_hidden'], lse_r=cfg['lse_r'], head_mode=cfg['head_mode'], signature=signature,
                geometry='B-Free 512, crop<=560, replicate pad to patch multiple (dinov3: none; clip: 518)'))
     log(f'[model] trainable params: {n_train:,}')
@@ -322,6 +341,8 @@ def capd_bfree_main(config):
     while st['ve'] < n_ve and st['status'] != 'complete':
         ve = st['ve']
         frame = pool[pool.virtual_epoch == ve].reset_index(drop=True)
+        if tseed != seed:   # same IDs per VE as GSD-P2, different order (deterministic -> resume-safe)
+            frame = frame.sample(frac=1.0, random_state=tseed * 1000 + ve).reset_index(drop=True)
         if st['phase'] == 'train':
             rows = pair_rows(frame)
             batches = pair_batches(len(frame), cfg['pairs_per_batch'])
@@ -329,7 +350,7 @@ def capd_bfree_main(config):
                 f"from step {st['step']}")
             model.train()
             step_rows, tick = [], time.monotonic()
-            for images, labels, indices, metas in capd_pair_loader(rows, batches[st['step']:], cfg, seed, 'train', ve):
+            for images, labels, indices, metas in capd_pair_loader(rows, batches[st['step']:], cfg, tseed, 'train', ve):
                 if elapsed_hours() > cfg['time_budget_hours']:
                     append_rows(folder / 'train_steps.csv', step_rows)
                     checkpoint_state('paused_time_budget')

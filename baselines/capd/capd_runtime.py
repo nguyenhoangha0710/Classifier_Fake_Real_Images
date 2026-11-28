@@ -9,7 +9,7 @@ What differs from GSD-aug (the proposed method):
   * PatchHead (LN -> DWConv3x3 -> GELU -> 1x1 -> GELU -> 1x1) -> patch logits s
   * MIL LSE pooling z = (logsumexp(r s) - log N) / r
   * loss = L_img + lambda_neg * L_neg (+ lambda_gap(t) * L_gap during warm-up)
-Backbones: 'clip' (CLIP ViT-L/14, patch 14, exactly GSD geometry) and 'dinov3' (ViT-L/16).
+Backbones: 'clip' (CLIP ViT-L/14, patch 14, exactly GSD geometry), 'dinov3' (ViT-L/16), 'dinov3_b' (ViT-B/16), 'dinov3_s' (ViT-S/16).
 """
 import os
 import sys
@@ -22,6 +22,16 @@ CAPD_VERSION = 'capd_tn1_v1'
 CAPD_EVAL_CASES = ['native', 'png_roundtrip', 'fake_jpeg96', 'all_jpeg96', 'all_jpeg90', 'all_jpeg80',
                    'resize_square256', 'resize_square560', 'blur_sigma1', 'resize256_jpeg96']
 DINOV3_WEIGHT_NAME = 'dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth'
+# backbone value -> (hub constructor in dinov3.hub.backbones, embed dim, depth). Same patch 16, RoPE, 4 register tokens,
+# ImageNet mean/std and LVD-1689M pretraining; only the size changes (ViT-L 300M / ViT-B 86M / ViT-S 21M).
+DINOV3_VARIANTS = {'dinov3': ('dinov3_vitl16', 1024, 24),
+                   'dinov3_b': ('dinov3_vitb16', 768, 12),
+                   'dinov3_s': ('dinov3_vits16', 384, 12)}
+
+
+def dinov3_weight_prefix(backbone):
+    """Official checkpoint names: dinov3_vit{s,b,l}16_pretrain_lvd1689m-<hash>.pth"""
+    return f'{DINOV3_VARIANTS[backbone][0]}_pretrain_lvd1689m'
 
 CAPD_DEFAULTS = dict(DEFAULT_CONFIG)  # GSD-aug defaults (data / augmentation / validation keys)
 CAPD_DEFAULTS.update(
@@ -46,6 +56,8 @@ CAPD_DEFAULTS.update(
     lora_rank=8, lora_alpha=8.0, head_hidden=256, lse_r=5.0,
     head_mode='patch',  # 'patch' = CAPD; 'gap' = A2 (GAP + Linear + BCE); 'patch_nogap' = C3 (CAPD without GAP branch / L_gap)
     lambda_neg=0.5, lambda_gap_max=0.5, gap_warmup_steps=315,
+    frozen_backbone=False,  # True = no LoRA, backbone under no_grad (any head_mode; e.g. A1-pix = gap_pix + frozen)
+    lora_last_n=0,  # 0 = LoRA on every block; n > 0 = LoRA only on the last n blocks (earlier blocks frozen, run under no_grad)
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
     warmup_steps=500, grad_clip=None,
     # --- bookkeeping ---
@@ -66,9 +78,9 @@ _T0 = time.monotonic()
 def backbone_spec(cfg):
     if cfg['backbone'] == 'clip':
         return dict(patch=14, mean=(.48145466, .4578275, .40821073), std=(.26862954, .26130258, .27577711))
-    if cfg['backbone'] == 'dinov3':
+    if cfg['backbone'] in DINOV3_VARIANTS:
         return dict(patch=16, mean=(.485, .456, .406), std=(.229, .224, .225))
-    raise ValueError(f"backbone must be 'clip' or 'dinov3', got {cfg['backbone']!r}")
+    raise ValueError(f"backbone must be 'clip' or one of {sorted(DINOV3_VARIANTS)}, got {cfg['backbone']!r}")
 
 
 def apply_head_mode(cfg):
@@ -80,7 +92,7 @@ def apply_head_mode(cfg):
     if cfg.get('head_mode') in ('gap', 'gap_frozen', 'gap_pix'):
         # 'gap_pix' (A2-pix): A2 image head + separate per-patch Linear supervised by the B-Free mask (L_pix)
         cfg.update(lse_r=0.0, lambda_neg=0.0, lambda_gap_max=0.0, gap_warmup_steps=0)
-    if cfg.get('head_mode') in ('gap_frozen', 'patch_frozen'):
+    if cfg.get('head_mode') in ('gap_frozen', 'patch_frozen') or cfg.get('frozen_backbone'):
         # A1 'gap_frozen': frozen DINOv3, NO LoRA, linear probe on GAP(tokens)
         # A3 'patch_frozen': frozen DINOv3, NO LoRA, full CAPD head + loss (PatchHead + LSE + L_neg + L_gap warmup)
         cfg.update(gradient_checkpointing=False)   # no backbone gradients -> nothing to checkpoint
@@ -110,7 +122,7 @@ def validate_capd(cfg):
 
 
 def protocol_signature(cfg, train, val, tests):
-    stable = {k: v for k, v in cfg.items() if k not in CAPD_VOLATILE_KEYS}
+    stable = {k: v for k, v in cfg.items() if k not in CAPD_VOLATILE_KEYS and not (k == 'lora_last_n' and not v)}
     return digest(dict(config=stable, version=CAPD_VERSION, train=train.sample_id.tolist(),
                        val=val.sample_id.tolist(), test=tests.sample_id.tolist()))
 
@@ -305,7 +317,7 @@ def find_file(root, name, max_depth=9):
         except OSError:
             continue
         for item in items:
-            if item.is_file() and item.name == name:
+            if item.is_file() and (name(item.name) if callable(name) else item.name == name):
                 hits.append(item)
             elif (item.is_dir() and depth < max_depth and item.name not in _SKIP_DIRS
                   and not item.name.startswith(('SD2.1_', 'COCO_real'))):
@@ -314,14 +326,17 @@ def find_file(root, name, max_depth=9):
 
 
 def resolve_dinov3(cfg):
+    prefix = dinov3_weight_prefix(cfg['backbone'])
     weights = Path(cfg['dinov3_weights']) if cfg['dinov3_weights'] else None
     if weights is None:
-        hits = find_file(cfg['input_root'], DINOV3_WEIGHT_NAME)
+        hits = find_file(cfg['input_root'], lambda n: n.startswith(prefix) and n.endswith('.pth'))
         if len(hits) != 1:
-            raise FileNotFoundError(f'Need exactly one {DINOV3_WEIGHT_NAME} under {cfg["input_root"]}; found '
+            raise FileNotFoundError(f'Need exactly one {prefix}*.pth under {cfg["input_root"]}; found '
                                     f'{list(map(str, hits))}. Add the private DINOv3 dataset as Input '
                                     'or set dinov3_weights.')
         weights = hits[0]
+    if not weights.name.startswith(prefix):
+        raise ValueError(f"backbone={cfg['backbone']} needs a {prefix}*.pth checkpoint, got {weights.name}")
     repo = Path(cfg['dinov3_repo']) if cfg['dinov3_repo'] else None
     if repo is None:
         hits = [p.parent.parent.parent for p in find_file(cfg['input_root'], 'backbones.py')
@@ -350,6 +365,7 @@ class ClipBackbone(nn.Module):
         self.ckpt = cfg['gradient_checkpointing']
         self.lora_root = self.v.encoder.layers
         self.expected_lora = 24 * 6
+        self.dim = 1024
 
     def forward(self, x):
         h = self.v.pre_layrnorm(self.v.embeddings(x, interpolate_pos_encoding=True))
@@ -368,24 +384,34 @@ class Dinov3Backbone(nn.Module):
         weights, repo = resolve_dinov3(cfg)
         if str(repo) not in sys.path:
             sys.path.insert(0, str(repo))
-        from dinov3.hub.backbones import dinov3_vitl16
-        m = dinov3_vitl16(pretrained=False)
+        import dinov3.hub.backbones as hub
+        ctor, dim, depth = DINOV3_VARIANTS[cfg['backbone']]
+        m = getattr(hub, ctor)(pretrained=False)
         state = torch.load(weights, map_location='cpu', weights_only=True)
         m.load_state_dict(state, strict=True)
+        if (int(m.embed_dim), len(m.blocks)) != (dim, depth):
+            raise ValueError(f'{ctor}: embed_dim/depth {(m.embed_dim, len(m.blocks))} != {(dim, depth)}')
         self.m = m.requires_grad_(False)
+        self.dim = dim
         self.prefix = 1 + int(m.n_storage_tokens)
         self.ckpt = cfg['gradient_checkpointing']
         self.lora_root = self.m.blocks
-        self.expected_lora = 24 * 4
+        self.expected_lora = depth * 4
+        self.depth = depth
+        self.grad_from = 0   # blocks [0, grad_from) run under no_grad (set by CAPD when lora_last_n > 0)
         self.weights_path, self.repo_path = str(weights), str(repo)
 
     def forward(self, x):
         m = self.m
         t, (H, W) = m.prepare_tokens_with_masks(x, None)
         rope = m.rope_embed(H=H, W=W) if m.rope_embed is not None else None
-        for blk in m.blocks:
+        for i, blk in enumerate(m.blocks):
             def fn(a, blk=blk):
                 return blk(a, rope)
+            if i < self.grad_from:   # frozen prefix (lora_last_n): no LoRA, no activations kept for backward
+                with torch.no_grad():
+                    t = fn(t)
+                continue
             t = checkpoint(fn, t, use_reentrant=False) if self.ckpt and torch.is_grad_enabled() else fn(t)
         return m.norm(t[:, self.prefix:])
 
@@ -395,13 +421,23 @@ class CAPD(nn.Module):
         super().__init__()
         self.backbone = ClipBackbone(cfg) if cfg['backbone'] == 'clip' else Dinov3Backbone(cfg)
         self.head_mode = cfg.get('head_mode', 'patch')
-        self.frozen = self.head_mode in ('gap_frozen', 'patch_frozen')
+        self.frozen = self.head_mode in ('gap_frozen', 'patch_frozen') or bool(cfg.get('frozen_backbone', False))
+        last_n = int(cfg.get('lora_last_n') or 0)
         if not self.frozen:   # A1 / A3 (*_frozen): backbone stays fully frozen, no LoRA
-            n = inject_lora(self.backbone.lora_root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
-            if n != self.backbone.expected_lora:
-                raise RuntimeError(f'LoRA injected into {n} layers, expected {self.backbone.expected_lora}')
+            root, expected = self.backbone.lora_root, self.backbone.expected_lora
+            if last_n:   # LoRA only on the last n blocks; blocks before them run under no_grad
+                if not isinstance(self.backbone, Dinov3Backbone) or not 0 < last_n <= self.backbone.depth:
+                    raise ValueError(f'lora_last_n={last_n} needs a DINOv3 backbone and 1..depth')
+                depth = self.backbone.depth
+                root = self.backbone.lora_root[depth - last_n:]
+                expected = expected // depth * last_n
+                self.backbone.grad_from = depth - last_n
+            n = inject_lora(root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
+            if n != expected:
+                raise RuntimeError(f'LoRA injected into {n} layers, expected {expected}')
+        self.lora_last_n = last_n
         self.patch = backbone_spec(cfg)['patch']
-        d, hid = 1024, cfg['head_hidden']
+        d, hid = self.backbone.dim, cfg['head_hidden']   # 1024 (ViT-L, CLIP-L), 768 (DINOv3 ViT-B), 384 (ViT-S)
         if self.head_mode in ('patch', 'patch_nogap', 'patch_frozen'):
             self.norm = nn.LayerNorm(d)
             self.dw = nn.Conv2d(d, d, 3, padding=1, groups=d)
