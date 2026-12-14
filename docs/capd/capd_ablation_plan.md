@@ -252,3 +252,56 @@ Câu hỏi: có cần LoRA trên cả 24 block không, hay chỉ cần các bloc
 - Chưa chạy GPU (máy dựng notebook không có torch): phải SMOKE, kiểm `lora_last_n=6/12` và `[model] trainable params: 788,482 / 1,574,914`.
 - **Test:** notebook eval cũ dựng LoRA trên 24 block nên `load_best` sẽ báo thiếu khóa → cần notebook eval mới (builder đã có `EXTRA` cho `p6_gap_pix_last6/12`).
 - **Đọc kết quả:** so với r8 đầy đủ trên selfcond_origBG, Tiny (native / JPEG80 / resize256), IoU định vị; so thêm với r4 (cùng 1,57M tham số với last-12) để tách "ít tham số" khỏi "vị trí LoRA". Dự đoán: last-6 kém rõ ở định vị và nhánh chưa thấy; last-12 gần bản đầy đủ.
+- **KẾT QUẢ TRAIN P6 (28/11):** cả hai chạy đủ 3 VE, best **VE2**. Output train: last-6 `hadinho0710/test-capd-a2pix-last6`, last-12 `hoangha071005/test-capd-last12` (tên "test" nhưng là checkpoint train).
+
+| (val 2.000 ID, VE best) | last-6 (block 19–24) | last-12 (block 13–24) | đầy đủ 24 block (r8) | r4 (24 block) |
+|---|--:|--:|--:|--:|
+| Trainable | 788.482 | 1.574.914 | 3.147.778 | 1.574.914 |
+| Thời gian train T4 | **3,27 h** | 4,42 h | ~6,8 h | 6,84 h |
+| val_loss | 0,0532 | 0,0266 | 0,0132 | **0,0115** |
+| native BA / AUC | 98,68 / 0,9987 | 99,68 / 0,9999 | 99,92 / 1,000 | **99,95** / 1,000 |
+| processed BA / AUC | 97,90 / 0,9965 | 98,75 / 0,9991 | 99,23 / 0,9998 | **99,43** / 0,9997 |
+| fake rec processed mask nhỏ | 93,9 | 95,1 | 99,1 | – |
+| pix AUC / IoU@0 (native) | 0,989 / 0,84 | 0,995 / 0,89 | 0,999 / **0,95** | 0,998 / 0,93 |
+
+  - Trong miền: thứ tự đầy đủ ≈ r4 > last-12 > last-6. Cùng 1,57M tham số, **r4 trên 24 block tốt hơn last-12** (val_loss 0,0115 so với 0,0266; IoU 0,93 so với 0,89) → vị trí LoRA quan trọng hơn số tham số; cần chỉnh cả các block đầu. Định vị giảm rõ khi bỏ LoRA ở block đầu (IoU 0,95 → 0,89 → 0,84).
+  - Thời gian train giảm đúng như dự kiến (6,8 → 4,4 → 3,3 h).
+  - Test: `eval_capd_A2pix_last6_kaggle_v2340.ipynb` / `eval_capd_A2pix_last12_kaggle_v2340.ipynb` (tự đặt `lora_last_n`; notebook eval cũ báo `Checkpoint mismatch`).
+- **KẾT QUẢ TEST P6 (29/11):** chi tiết `claude/capd_ablation_results.md` Bảng 16. B-Free macro AUC: 24 block 0,996 · last-12 0,977 · last-6 0,956; selfcond_origBG AUC 0,977 · 0,871 · 0,785; IoU selfcond_origBG 0,66 · 0,29 · 0,22. Tiny native AUC gần như giữ (0,988 · 0,988 · 0,980) nhưng Midjourney giảm. Cùng 1,57M tham số, r4 (24 block) ≫ last-12 → **giữ LoRA trên cả 24 block**; dự đoán "last-12 gần bản đầy đủ" sai ở B-Free.
+
+## Đợt 29/11 17:10: lịch LR warmup + cosine decay (P7)
+Câu hỏi: bản gốc giữ LR cố định sau warmup (LoRA 1e-4, head 1e-3); ở VE3 recall ảnh thật đã xử lý tụt còn 84,3 % nên val_loss tăng. Hạ LR dần ở VE2–VE3 có giữ được VE3 và cải thiện test không? Giữ nguyên A2-pix ViT-L r=8, 24 block (`b8_dinov3_gap_pix`), chỉ đổi lịch LR.
+
+| VARIANT | run | Lịch LR | Notebook train | Ước tính T4 |
+|---|---|---|---|--:|
+| (gốc) | `b8_dinov3_gap_pix` | warmup 500 → giữ cố định | `train_capd_bfree_gap_pix_kaggle_v1420.ipynb` | ~6,8 h |
+| `P7_cosine` | `p7_gap_pix_cosine` | warmup 500 → cosine về `min_lr_ratio = 0,01` (LoRA 1e-4 → 1e-6, head 1e-3 → 1e-5) | `train_capd_bfree_a2pix_cosine_kaggle_v1710.ipynb` | ~7 h |
+
+- Công thức (s ≥ 500, T = 9.450): η(s) = η_đỉnh · [0,01 + 0,99 · ½ · (1 + cos(π·(s − 500)/8.950))]. Hệ số ở bước 3.150 (hết VE1) 0,801; 6.300 (hết VE2) 0,283; 9.449 0,010 (đã kiểm bằng cách exec đúng đoạn code).
+- **Code:** `capd_bfree.py` thêm khóa `lr_schedule` ('constant' mặc định | 'cosine') và `min_lr_ratio` (0,01); tổng bước = n_ve × ve_ids / pairs_per_batch; log `[sched] warmup 500 + cosine -> 0.01 x LR at step 9450 ...`. Khi `lr_schedule='constant'` hai khóa bị bỏ khỏi chữ ký → resume các run cũ không đổi. `capd_runtime.lr_lambda` (TN1) không đổi.
+- Builder: VARIANT `P7_cosine`, hàm `tn2_cosine_notebook`; NOTEBOOK_VERSION `2026-11-29 17:10`.
+- Input: D-BFREE, D-DINO (ViT-L), D-GSD. Output `/kaggle/working/capd_a2pix_abl/p7_gap_pix_cosine/seed42/`; `history.json` có `lr_lora` / `lr_head` mỗi 10 bước → vẽ hình LR thật.
+- Test: kiến trúc không đổi → eval A2-pix với `EVAL_RUN='p7_gap_pix_cosine'` (cần thêm path checkpoint vào `_ck` khi có dataset).
+- Hình LR minh họa (công thức, chưa phải log): `docs/capd/hinh_bao_cao/learning_rate_cosine.png` (script `lr_cosine.py`); lịch thật của bản gốc: `learning_rate_theo_buoc.png` (từ log train).
+- Chưa chạy GPU: SMOKE trước, kiểm dòng `[sched] ... cosine`, `[model] trainable params: 3,147,778`, `pix=` khác 0.
+
+## Đợt 30/11 20:30: adapter SVD-residual kiểu Effort thay LoRA (P8)
+Câu hỏi: thay LoRA bằng adapter của Effort (Yan et al., ICML 2025: chỉ train không gian kỳ dị nhỏ nhất, trực giao với tri thức pretrain) có tổng quát hoá tốt hơn (Tiny, selfcond_origBG, resize256) với ít tham số hơn ~16 lần, và còn định vị tốt không? Giữ nguyên A2-pix ViT-L (head, L_pix, dữ liệu, split, 3 VE, LR cố định, seed 42), chỉ đổi adapter.
+
+| VARIANT | run | Adapter | LR adapter | Trainable |
+|---|---|---|---|--:|
+| (gốc) | `b8_dinov3_gap_pix` | LoRA r8, qkv/proj/fc1/fc2 × 24 | 1e-4 | 3.147.778 |
+| `P8_effort` | `p8_gap_pix_effort` | SVD residual rank 1, q/k/v/proj × 24 = 96 ma trận | 1e-4 | 198.754 |
+| `P8_effort_lr2e4` | `p8_gap_pix_effort_lr2e4` | như trên | 2e-4 (LR của Effort) | 198.754 |
+
+- **Cơ chế:** mỗi ma trận 1024×1024 (q, k, v tách từ qkv gộp; proj): SVD W = UΣVᵀ, đóng băng 1023 thành phần lớn (W_main), train (u, σ, v) của thành phần nhỏ nhất. Loss thêm L_orth = ‖[U_main,u]ᵀ[U_main,u] − I‖² + tương tự V, và L_ksv = |‖Ŵ‖_F² − ‖W‖_F²|, trung bình trên 96 ma trận; λ_orth = λ_ksv = 1 (bài báo không công bố λ — chưa kiểm chứng với code gốc vì GitHub của Effort không truy cập được từ phiên này).
+- **Code (`capd_runtime.py`):** lớp `SVDResidualLinear` + `inject_svd`; khóa `adapter` ('lora' | 'svd'), `svd_rank`, `lambda_orth`, `lambda_ksv`; `CAPD.svd_regularizers()`; `svd_names` = ('qkv','proj') cho DINOv3, ('q_proj','k_proj','v_proj','out_proj') cho CLIP; `is_trainable_key` lưu `svd_U/S/V` + `svd_U0/S0/V0`.
+  - Forward = base(x) + x·(u σ vᵀ − u₀ σ₀ v₀ᵀ)ᵀ (low-rank, không dựng W_main) → checkpoint không chứa weight DINOv3, load không phụ thuộc tính tất định của SVD.
+  - L_orth tính không cần U_main nhờ khối vuông: ‖U_mainᵀu‖² = ‖u‖² − ‖U₀ᵀu‖². L_ksv tính chính xác ở dạng low-rank.
+  - Đã kiểm bằng numpy (`test_svd_residual_numpy.py`): forward, L_orth, L_ksv khớp cách tính trực tiếp (sai số ~1e-15) và = 0 lúc khởi tạo.
+- **Code (`capd_bfree.py`):** khóa `adapter`, `svd_rank`, `lambda_orth`, `lambda_ksv` (bỏ khỏi chữ ký khi adapter='lora' → run cũ không đổi); adapter không weight decay (Effort dùng Adam); regularizer backward một lần mỗi bước (fp32); `train_steps.csv` thêm cột `l_orth`, `l_ksv`; log `[model] adapter=svd (Effort) rank=1 ... adapted matrices=96`.
+- **Notebook:** `train_capd_bfree_a2pix_effort_kaggle_v2030.ipynb`, `VARIANT = ['P8_effort', 'P8_effort_lr2e4']` (T4 x2) hoặc 1 tên. Input: D-BFREE, D-DINO (ViT-L), D-GSD. Output `/kaggle/working/capd_a2pix_abl/<run>/seed42/`. Ước tính ~6–7 h / run (SVD lúc khởi tạo ~30–60 s trên CPU).
+- **Test:** EXTRA eval đã có `p8_gap_pix_effort` / `p8_gap_pix_effort_lr2e4` (adapter='svd'); cần notebook eval dựng từ builder hiện tại (notebook eval cũ không có lớp SVD) + path checkpoint khi có dataset.
+- Chưa chạy GPU (máy dựng notebook không có torch): SMOKE trước, kiểm `adapted matrices=96`, `[model] trainable params: 198,754`, `l_orth`/`l_ksv` ≈ 0 lúc đầu, `pix=` khác 0.
+- **Đọc kết quả:** so với A2-pix r8 trên Tiny 8 điều kiện, selfcond_origBG, B-Free macro, định vị (IoU), BA@FPR5. Effort ≥ LoRA với 6 % tham số → đóng góp "adapter trực giao" cho phát hiện + định vị; Effort < LoRA rõ ở định vị → không gian rank 1 trên attention không đủ cho tín hiệu cục bộ (thử thêm svd_rank lớn hơn hoặc mở rộng sang MLP).
+- Bối cảnh: báo cáo khảo sát `claude/huong_dong_gop_moi_A2pix.md` (Effort 0,19M tham số là đối chứng reviewer sẽ hỏi).

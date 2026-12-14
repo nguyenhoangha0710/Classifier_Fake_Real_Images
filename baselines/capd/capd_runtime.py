@@ -58,6 +58,8 @@ CAPD_DEFAULTS.update(
     lambda_neg=0.5, lambda_gap_max=0.5, gap_warmup_steps=315,
     frozen_backbone=False,  # True = no LoRA, backbone under no_grad (any head_mode; e.g. A1-pix = gap_pix + frozen)
     lora_last_n=0,  # 0 = LoRA on every block; n > 0 = LoRA only on the last n blocks (earlier blocks frozen, run under no_grad)
+    adapter='lora',  # 'lora' | 'svd' = Effort-style SVD residual (Yan et al., ICML 2025) on the attention linears (P8)
+    svd_rank=1, lambda_orth=1.0, lambda_ksv=1.0,  # svd only: trainable residual rank; weights of L_orth / L_ksv
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
     warmup_steps=500, grad_clip=None,
     # --- bookkeeping ---
@@ -294,6 +296,73 @@ class LoRALinear(nn.Module):
         return self.base(x) + F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scale
 
 
+class SVDResidualLinear(nn.Module):
+    """Effort (Yan et al., ICML 2025): W = W_main + U_r diag(S_r) V_r^T, where (U_r, S_r, V_r) are the r SMALLEST singular
+    triplets (trainable) and W_main = W - U0 S0 V0^T (the top singular subspace, frozen). The weight is split row-wise into
+    `chunks` square blocks (DINOv3 fused qkv -> q, k, v), each decomposed separately.
+    Forward: base(x) + x (U S V^T - U0 S0 V0^T)^T, computed in low rank, so W_main is never materialized and the checkpoint
+    only stores (U, S, V) + the init (U0, S0, V0) -- no DINOv3 weights, and reloading does not depend on SVD determinism."""
+
+    def __init__(self, base, r, chunks=1):
+        super().__init__()
+        self.base, self.chunks = base, int(chunks)
+        W = base.weight.detach().float()
+        out_f, in_f = W.shape
+        if out_f % self.chunks or out_f // self.chunks != in_f:
+            raise ValueError(f'SVD residual expects square blocks: weight {tuple(W.shape)} / chunks {chunks}')
+        Wc = W.reshape(self.chunks, in_f, in_f)
+        U, S, Vh = torch.linalg.svd(Wc, full_matrices=False)          # (c,n,n) (c,n) (c,n,n), S descending
+        u, sv, v = U[..., -r:], S[..., -r:], Vh[..., -r:, :].transpose(-1, -2)   # smallest r: (c,n,r) (c,r) (c,n,r)
+        self.svd_U, self.svd_S, self.svd_V = nn.Parameter(u.clone()), nn.Parameter(sv.clone()), nn.Parameter(v.clone())
+        self.register_buffer('svd_U0', u.clone()); self.register_buffer('svd_S0', sv.clone()); self.register_buffer('svd_V0', v.clone())
+
+    in_features = property(lambda self: self.base.in_features)
+    out_features = property(lambda self: self.base.out_features)
+    weight = property(lambda self: self.base.weight)
+    bias = property(lambda self: self.base.bias)
+
+    def forward(self, x):
+        U = torch.cat([self.svd_U, self.svd_U0], -1)                   # (c,n,2r)
+        S = torch.cat([self.svd_S, -self.svd_S0], -1)                  # (c,2r)
+        V = torch.cat([self.svd_V, self.svd_V0], -1)
+        h = torch.einsum('...i,cir->...cr', x, V.to(x.dtype)) * S.to(x.dtype)
+        d = torch.einsum('...cr,cor->...co', h, U.to(x.dtype)).flatten(-2)
+        return self.base(x) + d
+
+    def regularizers(self):
+        """L_orth = ||[U_main,U]^T[U_main,U] - I||^2 + same for V; with square blocks U_main spans the complement of U0, so
+        ||U_main^T U||^2 = ||U||^2 - ||U0^T U||^2 (no U_main needed). L_ksv = | ||W_main + U S V^T||^2 - ||W||^2 |, exact in
+        low rank. Both are summed over the chunks; returns (L_orth, L_ksv, n_matrices)."""
+        U, S, V = self.svd_U.float(), self.svd_S.float(), self.svd_V.float()
+        U0, S0, V0 = self.svd_U0, self.svd_S0, self.svd_V0
+        eye = torch.eye(U.shape[-1], device=U.device)
+        def orth(A, A0):
+            gram = A.transpose(-1, -2) @ A
+            cross = (A ** 2).sum((-1, -2)) - ((A0.transpose(-1, -2) @ A) ** 2).sum((-1, -2))
+            return ((gram - eye) ** 2).sum((-1, -2)) + 2 * cross
+        l_orth = (orth(U, U0) + orth(V, V0)).sum()
+        W = self.base.weight.detach().float().reshape(self.chunks, U.shape[1], V.shape[1])
+        uWv = torch.einsum('cor,coi,cir->cr', U, W, V)                 # u_r^T W v_r
+        gram = lambda A, B: A.transpose(-1, -2) @ B                    # (c,r,r)
+        dw_sq = torch.einsum('ci,cij,cj->c', S, gram(U, U) * gram(V, V), S)        # ||U S V^T||^2
+        d0_sq = (S0 ** 2).sum(-1)                                                  # ||U0 S0 V0^T||^2
+        d0_dw = torch.einsum('ci,cij,cj->c', S0, gram(U0, U) * gram(V0, V), S)     # <U0 S0 V0^T, U S V^T>
+        inner = (S * uWv).sum(-1) - d0_dw                                          # <W_main, U S V^T>
+        # ||W_main + dW||^2 - ||W||^2 = (||W||^2 - 2<W,D0> + ||D0||^2) + 2<W_main,dW> + ||dW||^2 - ||W||^2, <W,D0> = ||D0||^2
+        diff = -d0_sq + 2 * inner + dw_sq
+        return l_orth, diff.abs().sum(), self.chunks
+
+
+def inject_svd(root, names, r):
+    targets = [(parent, name, child) for parent in root.modules()
+               for name, child in parent.named_children()
+               if name in names and isinstance(child, nn.Linear)]
+    for parent, name, child in targets:
+        chunks = child.out_features // child.in_features
+        setattr(parent, name, SVDResidualLinear(child, r, chunks))
+    return len(targets)
+
+
 def inject_lora(root, names, r, alpha):
     targets = [(parent, name, child) for parent in root.modules()
                for name, child in parent.named_children()
@@ -354,6 +423,7 @@ def resolve_dinov3(cfg):
 
 class ClipBackbone(nn.Module):
     lora_names = ('q_proj', 'k_proj', 'v_proj', 'out_proj', 'fc1', 'fc2')
+    svd_names = ('q_proj', 'k_proj', 'v_proj', 'out_proj')   # Effort: attention linears only
 
     def __init__(self, cfg):
         super().__init__()
@@ -378,6 +448,7 @@ class ClipBackbone(nn.Module):
 
 class Dinov3Backbone(nn.Module):
     lora_names = ('qkv', 'proj', 'fc1', 'fc2')
+    svd_names = ('qkv', 'proj')   # Effort: attention linears only; fused qkv is split into q, k, v blocks
 
     def __init__(self, cfg):
         super().__init__()
@@ -432,9 +503,14 @@ class CAPD(nn.Module):
                 root = self.backbone.lora_root[depth - last_n:]
                 expected = expected // depth * last_n
                 self.backbone.grad_from = depth - last_n
-            n = inject_lora(root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
+            if cfg.get('adapter', 'lora') == 'svd':   # P8: Effort SVD residual on attention linears instead of LoRA
+                names = self.backbone.svd_names
+                expected = expected // len(self.backbone.lora_names) * len(names)
+                n = inject_svd(root, names, int(cfg['svd_rank']))
+            else:
+                n = inject_lora(root, self.backbone.lora_names, cfg['lora_rank'], cfg['lora_alpha'])
             if n != expected:
-                raise RuntimeError(f'LoRA injected into {n} layers, expected {expected}')
+                raise RuntimeError(f'{cfg.get("adapter", "lora")} adapter injected into {n} layers, expected {expected}')
         self.lora_last_n = last_n
         self.patch = backbone_spec(cfg)['patch']
         d, hid = self.backbone.dim, cfg['head_hidden']   # 1024 (ViT-L, CLIP-L), 768 (DINOv3 ViT-B), 384 (ViT-S)
@@ -454,8 +530,17 @@ class CAPD(nn.Module):
         self.backbone.eval()  # no RoPE coordinate jitter / dropout in the frozen backbone
         return self
 
-    def lora_parameters(self):
-        return [p for n, p in self.named_parameters() if 'lora_' in n]
+    def lora_parameters(self):   # adapter parameters: LoRA factors or SVD residual (U, S, V)
+        return [p for n, p in self.named_parameters() if p.requires_grad and ('lora_' in n or '.svd_' in n)]
+
+    def svd_regularizers(self):
+        """Mean L_orth, mean L_ksv over all adapted weight matrices (Effort: (1/m) sum_i)."""
+        mods = [m for m in self.modules() if isinstance(m, SVDResidualLinear)]
+        lo, lk, cnt = 0., 0., 0
+        for m in mods:
+            o, k, c = m.regularizers()
+            lo, lk, cnt = lo + o, lk + k, cnt + c
+        return lo / max(cnt, 1), lk / max(cnt, 1)
 
     def head_parameters(self):
         return [p for n, p in self.named_parameters() if not n.startswith('backbone.')]
@@ -614,7 +699,8 @@ def extra_metrics(y, p):
 def is_trainable_key(k):
     # LoRA factors + head only. NOTE: 'lora_root' aliases the backbone blocks, so a plain
     # "'lora_' in k" test would also match every frozen backbone weight (1.2 GB per file).
-    return k.endswith(('.lora_A', '.lora_B')) or not k.startswith('backbone.')
+    return (k.endswith(('.lora_A', '.lora_B', '.svd_U', '.svd_S', '.svd_V', '.svd_U0', '.svd_S0', '.svd_V0'))
+            or not k.startswith('backbone.'))
 
 
 def state_of(model):

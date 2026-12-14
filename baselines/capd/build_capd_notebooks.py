@@ -195,7 +195,7 @@ for run in RUNS:
 '''
 
 
-NOTEBOOK_VERSION = '2026-11-27 16:45 (A2-pix ViT-L LoRA last-6 / last-12 blocks)'
+NOTEBOOK_VERSION = '2026-11-30 20:30 (train A2-pix ViT-L Effort SVD-residual adapter instead of LoRA)'
 BANNER = f'print("=" * 60)\nprint("Nguyen Hoang Ha")\nprint("CAPD notebook version: {NOTEBOOK_VERSION}")\nprint("=" * 60)\n'
 
 
@@ -318,7 +318,9 @@ for _ck in (Path('/kaggle/input/datasets/hadinho0710/checkpoin-capd-train-tiny/c
             Path('/kaggle/input/datasets/hadinho0710/checkpoint-absolute-capdbfree-pix-vits-dino/capd_tn2_gap_pix_vits'),  # A2-pix ViT-S (26/11)
             Path('/kaggle/input/datasets/hoangha071005/checkpoint-absolute-capd-bree-pix-vitb16-dino/capd_tn2_gap_pix_vitb'),  # A2-pix ViT-B (26/11)
             Path('/kaggle/input/datasets/hadinho0710/check-point-test-bfree-a2pix-r4/capd_a2pix_abl'),  # A2-pix LoRA r4 (27/11)
-            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-bfree-a2pix-r16/capd_a2pix_abl')):  # A2-pix LoRA r16 (27/11)
+            Path('/kaggle/input/datasets/hoangha071005/checkpoint-capd-bfree-a2pix-r16/capd_a2pix_abl'),  # A2-pix LoRA r16 (27/11)
+            Path('/kaggle/input/datasets/hadinho0710/test-capd-a2pix-last6/capd_a2pix_abl'),  # A2-pix LoRA last-6 (28/11)
+            Path('/kaggle/input/datasets/hoangha071005/test-capd-last12/capd_a2pix_abl')):  # A2-pix LoRA last-12 (28/11)
     if TRAIN_OUTPUT is None and (_ck / EVAL_RUN / 'seed42' / 'best.pt').is_file():
         TRAIN_OUTPUT = str(_ck)
 if TRAIN_OUTPUT is None:
@@ -331,7 +333,8 @@ RESUME_FROM = TRAIN_OUTPUT
 EXTRA = {'p1_gap_pix_frozen': dict(frozen_backbone=True),
          'p5_gap_pix_r4': dict(lora_rank=4, lora_alpha=4.0),
          'p5_gap_pix_r16': dict(lora_rank=16, lora_alpha=16.0),
-         'p6_gap_pix_last6': dict(lora_last_n=6), 'p6_gap_pix_last12': dict(lora_last_n=12)}.get(EVAL_RUN, {})
+         'p6_gap_pix_last6': dict(lora_last_n=6), 'p6_gap_pix_last12': dict(lora_last_n=12),
+         'p8_gap_pix_effort': dict(adapter='svd', svd_rank=1), 'p8_gap_pix_effort_lr2e4': dict(adapter='svd', svd_rank=1)}.get(EVAL_RUN, {})
 print('EVAL_RUN', EVAL_RUN, '| backbone', BACKBONE, '| head_mode', HEAD_MODE, '| extra', EXTRA, '| checkpoint', TRAIN_OUTPUT)
 
 # 1 model, 2 GPU: GPU 0 test Tiny 10 case, GPU 1 test B-Free valid (thư mục output riêng, không ghi đè nhau)
@@ -765,6 +768,9 @@ VARIANTS = {
     'P5_r16':      ('p5_gap_pix_r16',      dict(lora_rank=16, lora_alpha=16.0)),
     'P6_last6':    ('p6_gap_pix_last6',    dict(lora_last_n=6)),                    # LoRA r=8 chỉ trên 6 block cuối (19–24)
     'P6_last12':   ('p6_gap_pix_last12',   dict(lora_last_n=12)),                   # LoRA r=8 chỉ trên 12 block cuối (13–24)
+    'P7_cosine':   ('p7_gap_pix_cosine',   dict(lr_schedule='cosine', min_lr_ratio=0.01)),  # warmup 500 + cosine về 1% LR đỉnh
+    'P8_effort':   ('p8_gap_pix_effort',   dict(adapter='svd', svd_rank=1, lambda_orth=1.0, lambda_ksv=1.0)),  # Effort SVD residual (rank 1, q/k/v/proj) thay LoRA; LR adapter 1e-4 như A2-pix
+    'P8_effort_lr2e4': ('p8_gap_pix_effort_lr2e4', dict(adapter='svd', svd_rank=1, lambda_orth=1.0, lambda_ksv=1.0, lr_lora=2e-4)),  # như trên, LR adapter 2e-4 (LR của paper Effort)
 }
 """
 
@@ -1062,6 +1068,99 @@ Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy l�
     raise AssertionError('VARIANT cell not found')
 
 
+def tn2_cosine_notebook(source):
+    """A2-pix ViT-L/16 r=8, 24 block, chỉ đổi lịch LR: warmup 500 + cosine decay về min_lr_ratio = 0,01."""
+    nb = tn2_a2pix_ablation_notebook(source)
+    cells = nb['cells']
+    cells[0] = md("""
+# A2-pix DINOv3 ViT-L/16 — **warmup + cosine LR decay** · run `p7_gap_pix_cosine`
+
+Giữ nguyên A2-pix (`b8_dinov3_gap_pix`): DINOv3 ViT-L/16, LoRA r = 8 (alpha 8) trên qkv / proj / fc1 / fc2 của cả 24 block,
+z = Linear(GAP) + BCE, pix_head + L_pix (mask B-Free, λ = 1), cùng dữ liệu / split GSD-P2, AdamW (wd 0,01), 3 VE = 9.450 bước, seed 42.
+
+**Chỉ đổi lịch LR** (`lr_schedule='cosine'`, `min_lr_ratio=0.01`):
+- bước 0–499: warmup tuyến tính (giống bản gốc);
+- bước 500–9.450: η(s) = η_đỉnh · [0,01 + 0,99 · ½ · (1 + cos(π · (s − 500) / 8.950))].
+- LoRA 1e-4 → 1e-6, head 1e-3 → 1e-5. Hết VE1 ≈ 0,80 × đỉnh, hết VE2 ≈ 0,28 × đỉnh.
+
+Bản gốc: warmup 500 rồi **giữ cố định**. Câu hỏi: hạ LR ở VE2–VE3 có giữ được recall ảnh thật đã xử lý (VE3 bản gốc tụt còn 84,3 %) và cải thiện val_loss / test không?
+
+Tham số train: **3,147,778** (như bản gốc). Ước tính T4: ~7 h (giống A2-pix).
+Output: `/kaggle/working/capd_a2pix_abl/p7_gap_pix_cosine/seed42/` — `history.json` / log có `lr_lora`, `lr_head` từng bước để vẽ hình LR thật.
+Test: notebook eval A2-pix, `EVAL_RUN = 'p7_gap_pix_cosine'` (kiến trúc không đổi nên load như bản gốc).
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private; weight ViT-L + `dinov3_repo`)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (Import xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All. Log phải có `[sched] warmup ... + cosine -> 0.01`, `[model] trainable params: 3,147,778`, `pix=` khác 0, `[exit] complete`
+→ `SMOKE=False` → Save & Run All. Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại (lịch cosine resume đúng bước).
+Xong: Save Version → Output → New Dataset (gợi ý `checkpoint-capd-a2pix-cosine`).
+""")
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if "VARIANT = ['P0_s43', 'P0_s44']" in src:
+            src = src.replace("VARIANT = ['P0_s43', 'P0_s44']    # 1 tên (GPU 0) hoặc 2 tên (GPU 0 + GPU 1, cần T4 x2). Xem bảng ở đầu notebook",
+                              "VARIANT = 'P7_cosine'           # warmup 500 + cosine decay về 1% LR đỉnh (LoRA 1e-4 -> 1e-6, head 1e-3 -> 1e-5)")
+            assert "VARIANT = 'P7_cosine'" in src
+            cells[i] = code(src)
+            return nb
+    raise AssertionError('VARIANT cell not found')
+
+
+def tn2_effort_notebook(source):
+    """A2-pix ViT-L/16 với adapter SVD-residual kiểu Effort (Yan et al., ICML 2025) thay cho LoRA; head + L_pix giữ nguyên."""
+    nb = tn2_a2pix_ablation_notebook(source)
+    cells = nb['cells']
+    cells[0] = md("""
+# A2-pix DINOv3 ViT-L/16 — **adapter SVD-residual kiểu Effort** thay LoRA · run `p8_gap_pix_effort`
+
+Giữ nguyên A2-pix (`b8_dinov3_gap_pix`): DINOv3 ViT-L/16, head ảnh GAP + Linear (BCE), pix_head + L_pix (mask B-Free, λ = 1),
+cùng dữ liệu / split GSD-P2, 3 VE = 9.450 bước, warmup 500 rồi LR cố định, seed 42. **Chỉ đổi adapter:**
+
+- **LoRA (gốc):** ΔW = B·A, r = 8, trên qkv / proj / fc1 / fc2 × 24 block → 3.145.728 tham số.
+- **Effort (P8):** với mỗi ma trận attention W (q, k, v tách từ qkv gộp, và proj; 24 × 4 = 96 ma trận 1024 × 1024):
+  SVD W = U Σ Vᵀ; **đóng băng r−1 = 1023 thành phần lớn nhất** (W_main), **chỉ train 1 thành phần nhỏ nhất** (u, σ, v).
+  Thêm hai ràng buộc của Effort: L_orth (giữ [U_main, u] và [V_main, v] trực chuẩn) và L_ksv (giữ ‖Ŵ‖_F = ‖W‖_F).
+  L = L_cls + L_pix + λ_orth·L_orth + λ_ksv·L_ksv (trung bình trên 96 ma trận; λ = 1, bài báo không công bố λ).
+- Tham số adapter: 96 × (1024 + 1 + 1024) = **196.704** (≈ 6 % so với LoRA r8). Tổng train **198.754** (+ 2 head).
+- Adapter không dùng weight decay (Effort dùng Adam). Không áp vào fc1 / fc2 (Effort chỉ chỉnh attention).
+
+Hai variant (T4 x2 chạy cả hai, `VARIANT = ['P8_effort', 'P8_effort_lr2e4']`):
+| VARIANT | run | LR adapter | Ghi chú |
+|---|---|---|---|
+| `P8_effort` | `p8_gap_pix_effort` | 1e-4 | chỉ đổi adapter so với A2-pix |
+| `P8_effort_lr2e4` | `p8_gap_pix_effort_lr2e4` | 2e-4 | LR của paper Effort |
+
+Câu hỏi: không gian chỉnh nhỏ, trực giao với tri thức pretrain có tổng quát hoá tốt hơn LoRA (Tiny, selfcond_origBG, resize256) không, và còn định vị tốt không?
+
+Checkpoint chỉ lưu (u, σ, v) + giá trị khởi tạo (u₀, σ₀, v₀), không chứa weight DINOv3. Forward = base(x) + x·(u σ vᵀ − u₀ σ₀ v₀ᵀ)ᵀ (low-rank, không dựng W_main).
+Output: `/kaggle/working/capd_a2pix_abl/<run>/seed42/`; `train_steps.csv` có thêm cột `l_orth`, `l_ksv`.
+Test: notebook eval A2-pix với `EVAL_RUN = 'p8_gap_pix_effort'` (đã có EXTRA adapter='svd').
+
+## Input cần Add
+1. `baopv051/b-free-training-data` (có `mask/mask`)
+2. `hadinho0710/dinov3-weight` (private; weight ViT-L + `dinov3_repo`)
+3. `hoangha071005/check-point-gsd-train-bfee-samecat-ori` (dùng lại audit → split trùng GSD)
+
+Settings: **GPU T4** (T4 x2 nếu chạy 2 variant; Import xong phải chọn lại GPU), **Internet ON**.
+`SMOKE=True` → Run All. Log phải có `[model] adapter=svd (Effort) rank=1 ... adapted matrices=96`, `[model] trainable params: 198,754`,
+`pix=` khác 0, `l_orth` / `l_ksv` nhỏ (≈ 0 lúc đầu), `[exit] complete` → `SMOKE=False` → Save & Run All. Ước tính T4: ~6–7 h / run.
+Hết giờ: Add output phiên này làm Input, điền `RESUME_FROM`, chạy lại. Xong: Save Version → Output → New Dataset (gợi ý `checkpoint-capd-a2pix-effort`).
+""")
+    for i, c in enumerate(cells):
+        src = ''.join(c['source'])
+        if "VARIANT = ['P0_s43', 'P0_s44']" in src:
+            src = src.replace("VARIANT = ['P0_s43', 'P0_s44']    # 1 tên (GPU 0) hoặc 2 tên (GPU 0 + GPU 1, cần T4 x2). Xem bảng ở đầu notebook",
+                              "VARIANT = ['P8_effort', 'P8_effort_lr2e4']   # 2 tên = T4 x2; 1 GPU thì để 'P8_effort'")
+            assert "VARIANT = ['P8_effort'" in src
+            cells[i] = code(src)
+            return nb
+    raise AssertionError('VARIANT cell not found')
+
+
 def eval_rank_notebook(source, rank):
     ck = {4: 'hadinho0710/check-point-test-bfree-a2pix-r4', 16: 'hoangha071005/checkpoint-capd-bfree-a2pix-r16'}[rank]
     run = f'p5_gap_pix_r{rank}'
@@ -1098,6 +1197,43 @@ Xong: Save Version → Output → New Dataset (gợi ý `test-capd-a2pix-r{rank}
     raise AssertionError('EVAL_RUN cell not found')
 
 
+def eval_lastn_notebook(source, n):
+    ck = {6: 'hadinho0710/test-capd-a2pix-last6', 12: 'hoangha071005/test-capd-last12'}[n]
+    run, first = f'p6_gap_pix_last{n}', 24 - n + 1
+    n_train = n * 131072 + 2050
+    nb = eval_notebook(source)
+    nb['cells'][0] = md(f"""
+# Test A2-pix ViT-L/16 **LoRA chỉ trên {n} block cuối** (block {first}–24, `{run}`): Tiny 10 case + B-Free valid 6 nhánh
+
+Cùng giao thức với test A2-pix r8 đầy đủ (`hoangha071005/test-capd-a2pix`) và rank 4 / 16: GPU 0 test Tiny (`/kaggle/working/capd_eval_tiny`),
+GPU 1 test B-Free valid (`/kaggle/working/capd_eval_bfree`). Notebook tự đặt `lora_last_n = {n}` (LoRA r = 8 chỉ ở block {first}–24) khi dựng model.
+- Tiny: native, png_roundtrip, fake_jpeg96, all_jpeg96/90/80, resize_square256/560, blur_sigma1, resize256_jpeg96.
+- B-Free valid: 10.304 ID × (1 real + 6 nhánh fake), ảnh nguyên 512; có cột định vị (loc_auc / loc_iou) cho ảnh fake origBG.
+
+## Input cần Add (5)
+| Input | Vì sao |
+|---|---|
+| `{ck}` | checkpoint: `capd_a2pix_abl/{run}/seed42/best.pt` (best = VE2) |
+| `hadinho0710/dinov3-weight` | weight DINOv3 ViT-L/16 + `dinov3_repo` (để **Private**) |
+| `baopv051/b-free-training-data` | B-Free valid + `mask/mask` |
+| `yangsangtai/tiny-genimage` | Tiny-GenImage |
+| `hadinho0710/mainfest-train-genimage` | split Tiny test 7.000 ảnh (GSD seed 42) |
+
+Settings: **GPU T4 x2** (Import xong phải chọn lại GPU), **Internet ON**.
+Chạy: `SMOKE=True` → Run All. Log phải có `extra {{'lora_last_n': {n}}}`, `[model] trainable params: {n_train:,}`, không có lỗi `Checkpoint mismatch`,
+và cả hai job `[exit] complete` → `SMOKE=False` → Save & Run All. Ước tính như rank 8: B-Free khoảng 2,2 h, Tiny khoảng 1 h.
+Xong: Save Version → Output → New Dataset (gợi ý `eval-capd-a2pix-last{n}`, Public được: output không chứa weight DINOv3).
+""")
+    for c in nb['cells']:
+        src = ''.join(c['source'])
+        if "EVAL_RUN = 'b8_dinov3_gap_pix'" in src:
+            src = src.replace("SMOKE = False", "SMOKE = True                       # True: chạy thử; False: test đầy đủ", 1)
+            c['source'] = src.replace("EVAL_RUN = 'b8_dinov3_gap_pix'", f"EVAL_RUN = '{run}'").splitlines(keepends=True)
+            assert f"EVAL_RUN = '{run}'" in ''.join(c['source']) and 'SMOKE = True' in ''.join(c['source'])
+            return nb
+    raise AssertionError('EVAL_RUN cell not found')
+
+
 def main():
     source = runtime_source()
     for name, nb in [('train_capd_tn1_kaggle.ipynb', train_notebook(source)),
@@ -1108,6 +1244,8 @@ def main():
                      ('eval_capd_A2pix_vitb_kaggle.ipynb', eval_size_notebook(source, 'b')),
                      ('eval_capd_A2pix_r4_kaggle.ipynb', eval_rank_notebook(source, 4)),
                      ('eval_capd_A2pix_r16_kaggle.ipynb', eval_rank_notebook(source, 16)),
+                     ('eval_capd_A2pix_last6_kaggle.ipynb', eval_lastn_notebook(source, 6)),
+                     ('eval_capd_A2pix_last12_kaggle.ipynb', eval_lastn_notebook(source, 12)),
                      ('dinov3_download_kaggle.ipynb', dinov3_notebook()),
                      ('train_capd_bfree_kaggle.ipynb', tn2_notebook(runtime_source(bfree=True))),
                      ('train_capd_bfree_gap_kaggle.ipynb', tn2_gap_notebook(runtime_source(bfree=True))),
@@ -1121,6 +1259,8 @@ def main():
                      ('train_capd_bfree_a2pix_r16_kaggle.ipynb', tn2_rank_notebook(runtime_source(bfree=True), 16)),
                      ('train_capd_bfree_a2pix_last6_kaggle.ipynb', tn2_lastn_notebook(runtime_source(bfree=True), 6)),
                      ('train_capd_bfree_a2pix_last12_kaggle.ipynb', tn2_lastn_notebook(runtime_source(bfree=True), 12)),
+                     ('train_capd_bfree_a2pix_cosine_kaggle.ipynb', tn2_cosine_notebook(runtime_source(bfree=True))),
+                     ('train_capd_bfree_a2pix_effort_kaggle.ipynb', tn2_effort_notebook(runtime_source(bfree=True))),
                      ('train_capd_bfree_gap_pix_vitb_kaggle.ipynb', tn2_gap_pix_size_notebook(runtime_source(bfree=True), 'b')),
                      ('train_capd_bfree_gap_pix_vits_kaggle.ipynb', tn2_gap_pix_size_notebook(runtime_source(bfree=True), 's')),
                      ('dinov3_download_vitb_vits_kaggle.ipynb', download_bs_notebook())]:

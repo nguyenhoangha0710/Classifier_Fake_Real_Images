@@ -516,3 +516,38 @@ Từ `predictions_bfree.csv` (cột `loc_iou`, IoU@0 trên lưới 32×32: patch
 - **Nhận xét:** trên kiểu dữ liệu train, IoU tăng đều theo rank (0,932 → 0,948 → 0,962, có ý nghĩa), khác với phân loại (rank gần như không ảnh hưởng). Trên nhánh chưa thấy, r8 ≈ r16, r4 kém nhất. Một seed.
 - **diffcat_origBG: IoU thấp một phần do ground truth.** Ảnh diffcat thay đổi cả pixel ngoài mask (276169: 11 % pixel ngoài mask đổi > 20, vùng đổi là một hình chữ nhật bao quanh vật); heatmap của cả 3 rank khoanh đúng vùng chữ nhật này, nên IoU so với mask đối tượng bị đánh giá thấp.
 - Hình: `baselines/capd/heatmap/rank_27-11/heatmap_rank_A2pix.png` (ảnh đầu vào, ground truth, heatmap r4 / r8 / r16; 6 ảnh có IoU gần trung vị mỗi nhánh, cả 3 rank đều dự đoán fake), bản `_kem_anh_that` thêm cột ảnh COCO gốc; `iou_rank_A2pix.png` (biểu đồ IoU). Dữ liệu `loc_iou_r4_r8_r16.csv`, bản đồ `smaps.npz`, script `render.py`, `chart.py`.
+
+## Bảng 16: A2-pix theo vị trí LoRA (24 block · 12 block cuối · 6 block cuối), 29/11
+Nguồn test: last-6 `hadinho0710/output-test-a2pix-last6`; last-12 `hoangha071005/output-test-a2pix-last12`; 24 block (r8) `hoangha071005/test-capd-a2pix`; r4 `hadinho0710/test-capd-a2pix-r4`. Tất cả ViT-L/16, A2-pix (GAP + BCE, pix_head + L_pix λ=1), cùng dữ liệu / split / LR / 3 VE, seed 42, best VE2. last-6 / last-12 = LoRA r=8 chỉ ở block 19–24 / 13–24, block trước chạy `no_grad`. Ngưỡng FPR5 τ = phân vị 95% z real val (native + processed).
+
+| | last-6 | last-12 | 24 block, r4 | **24 block, r8 (chính)** |
+|---|--:|--:|--:|--:|
+| Tham số train | 0,79M | 1,57M | 1,57M | 3,15M |
+| Thời gian train T4 | **3,27 h** | 4,42 h | 6,84 h | ~6,8 h |
+| val_loss · val processed BA | 0,0532 · 97,90 | 0,0266 · 98,75 | **0,0115 · 99,43** | 0,0132 · 99,23 |
+| **B-Free macro BA @0,5 / AUC** | 88,74 / 0,9559 | 91,94 / 0,9767 | **96,63** / 0,9950 | 96,61 / **0,9958** |
+| B-Free mean case 1–5 BA / AUC | 86,76 / 0,9473 | 90,42 / 0,9721 | **95,99** / 99,41 | 95,96 / **99,50** |
+| selfcond BA / AUC | 79,2 / 0,955 | 89,1 / 0,990 | **97,5 / 0,999** | 96,0 / 0,9985 |
+| **selfcond_origBG BA / AUC** | 58,4 / 0,785 | 64,0 / 0,871 | 82,8 / 0,971 | **84,2 / 0,977** |
+| samecat · samecat_origBG · diffcat · diffcat_origBG BA | 98,7 · 98,6 · 98,9 · 98,7 | 99,6 · 99,6 · 99,8 · 99,5 | 99,9 · 99,8 · 99,9 · 99,8 | 99,8 · 99,9 · 99,8 · 99,9 |
+| Real recall B-Free @0,5 | 98,79 | 99,78 | 99,81 | 99,78 |
+| **Tiny native BA / AUC** | 90,44 / 0,980 | 90,51 / 0,988 | **91,71 / 0,991** | 90,30 / 0,988 |
+| Tiny JPEG80 BA / AUC | 87,8 / 0,972 | 88,2 / 0,983 | **90,5 / 0,988** | 90,1 / 0,986 |
+| Tiny resize256 BA / AUC | **86,7** / 0,972 | 85,3 / 0,974 | 83,9 / 0,972 | 81,8 / 0,971 |
+| Tiny resize256 + JPEG96 BA / AUC | **85,3** / 0,967 | 84,0 / 0,969 | 83,9 / 0,969 | 82,3 / 0,968 |
+| τ (FPR5) | −2,12 | −4,65 | −5,37 | −5,40 |
+| B-Free macro BA @FPR5 | 90,08 | 93,91 | 97,52 | **97,72** |
+| selfcond_origBG BA @FPR5 | 64,0 | 76,4 | 91,8 | **92,4** |
+| Tiny native · JPEG80 · resize256 BA @FPR5 | 93,2 · 91,4 · 91,1 | 94,8 · 93,2 · 92,0 | **95,0** · 91,9 · 91,1 | 94,7 · **92,7 · 92,2** |
+| Định vị samecat_origBG AUC / IoU@0 | 0,989 / 0,841 | 0,995 / 0,895 | 0,998 / 0,932 | **0,999 / 0,948** |
+| Định vị selfcond_origBG AUC / IoU@0 | 0,872 / **0,215** | 0,910 / 0,286 | 0,973 / 0,634 | **0,979 / 0,661** |
+| Định vị diffcat_origBG AUC / IoU@0 | 0,892 / 0,572 | 0,904 / 0,612 | 0,905 / 0,630 | 0,905 / **0,637** |
+
+Tiny native theo generator (BA / AUC), last-6 · last-12 · r8: ADM 83,0/0,953 · 80,4/0,963 · 76,4/0,943; BigGAN 91,4/0,991 · 89,2/0,997 · 84,9/0,994; GLIDE 92,9/0,991 · 91,9/0,996 · 88,2/0,992; Midjourney **70,1/0,931 · 74,4/0,968** · 87,3/0,990; SD1.5 98,3/0,999 · 99,5/1,000 · 99,8/1,000; VQDM 98,3/0,999 · 98,4/0,999 · 95,9/0,999; Wukong 99,1/1,000 · 99,8/1,000 · 99,6/1,000.
+
+### Kết luận vị trí LoRA
+1. **LoRA cần có ở cả các block đầu.** Bỏ LoRA ở 12 / 18 block đầu làm B-Free macro AUC giảm 0,996 → 0,977 → 0,956; nhánh khó selfcond_origBG sụp (AUC 0,977 → 0,871 → 0,785; BA sau hiệu chỉnh 92,4 → 76,4 → 64,0) và định vị trên nhánh này gần như mất (IoU 0,66 → 0,29 → 0,22). Các nhánh inpaint (dấu vết rõ) vẫn ≥ 98,6 BA.
+2. **Vị trí quan trọng hơn số tham số:** cùng 1,57M tham số, r4 trên 24 block hơn last-12 ở mọi chỉ số B-Free (macro AUC 0,995 so với 0,977; selfcond_origBG 0,971 so với 0,871) và định vị.
+3. **Tiny gần như không đổi ở ảnh sạch** (AUC 0,980–0,991) nhưng Midjourney giảm mạnh (AUC 0,990 → 0,968 → 0,931). last-6 / last-12 có BA @0,5 ở resize256 cao hơn r8, chủ yếu do ngưỡng (τ lệch: −2,1 / −4,7 so với −5,4); sau hiệu chỉnh FPR5 r8 vẫn ≥.
+4. **Diễn giải:** dấu vết inpaint tinh (selfcond_origBG: chỉ vài % pixel đổi) nằm ở đặc trưng cấp thấp của các block đầu; các block cuối của DINOv3 đã trừu tượng hoá nên LoRA ở đó không khôi phục được. Phù hợp giả thuyết ở mục thiết kế: cần chỉnh cả phần cấp thấp.
+5. Giữ cấu hình chính **LoRA trên toàn bộ 24 block**. last-6 chỉ đáng dùng khi cần train nhanh (3,3 h) và chấp nhận mất nhánh khó. Một seed; chênh lệch ở đây lớn (0,02–0,19 AUC) nên vượt xa nhiễu seed dự kiến.

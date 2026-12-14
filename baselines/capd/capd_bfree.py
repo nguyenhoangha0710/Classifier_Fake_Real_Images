@@ -37,10 +37,15 @@ CAPD_BFREE_DEFAULTS = dict(
     pix_mask_source='bfree_mask',   # 'bfree_mask' = official mask/mask/<id>.png; 'diff' = |fake - real| > mask_diff_threshold (P3)
     frozen_backbone=False,          # True = no LoRA, backbone under no_grad (P1: A1-pix = gap_pix + frozen)
     lora_last_n=0,                  # 0 = LoRA on all blocks; n > 0 = LoRA only on the last n blocks (P6)
+    adapter='lora',                 # 'svd' = Effort SVD residual (smallest svd_rank singular triplets of q/k/v/proj) instead of LoRA (P8)
+    svd_rank=1, lambda_orth=1.0, lambda_ksv=1.0,
     train_seed=None,                # None = seed (42). Seed study (P0): model init + augmentation draws + ID order inside
                                     # each VE change; split / validation IDs / validation processing stay seed 42 (GSD-P2).
     lr_lora=1e-4, lr_head=1e-3, weight_decay=0.01, betas=[0.9, 0.999], eps=1e-8,
-    warmup_steps=500, grad_clip=None, precision='fp16', gradient_checkpointing=True, max_nonfinite=50,
+    warmup_steps=500,
+    lr_schedule='constant',         # 'constant' = warmup rồi giữ LR (mọi run cũ); 'cosine' = warmup rồi cosine về min_lr_ratio·LR (P7)
+    min_lr_ratio=0.01,              # chỉ dùng khi lr_schedule='cosine': LR bước cuối = min_lr_ratio × LR đỉnh
+    grad_clip=None, precision='fp16', gradient_checkpointing=True, max_nonfinite=50,
     # ---- session ----
     num_workers=2, time_budget_hours=10.8, save_every_steps=250, log_every_steps=10, smoke=False,
 )
@@ -75,6 +80,14 @@ def validate_capd_bfree(cfg):
         raise ValueError("pix_mask_source must be 'bfree_mask' or 'diff'")
     if not isinstance(cfg['lora_last_n'], int) or cfg['lora_last_n'] < 0:
         raise ValueError('lora_last_n must be an int >= 0 (0 = all blocks)')
+    if cfg['adapter'] not in ('lora', 'svd'):
+        raise ValueError("adapter must be 'lora' or 'svd'")
+    if cfg['adapter'] == 'svd' and (cfg['frozen_backbone'] or int(cfg['svd_rank']) < 1):
+        raise ValueError('adapter=svd needs a trainable backbone and svd_rank >= 1')
+    if cfg['lr_schedule'] not in ('constant', 'cosine'):
+        raise ValueError("lr_schedule must be 'constant' or 'cosine'")
+    if not 0.0 <= float(cfg['min_lr_ratio']) <= 1.0:
+        raise ValueError('min_lr_ratio must be in [0, 1]')
     if cfg['train_seed'] is not None and not isinstance(cfg['train_seed'], int):
         raise ValueError('train_seed must be an int or None')
     if cfg['head_mode'] != 'gap_pix' and (cfg['pix_mask_source'] != 'bfree_mask'):
@@ -285,7 +298,9 @@ def capd_bfree_main(config):
     if not cfg['smoke']:
         split_check = compare_with_gsd_split(split_summary, gsd_dir)
         write_json(folder / 'split_vs_gsd.json', dict(gsd_dir=gsd_dir, identical=split_check))
-    stable = {k: v for k, v in cfg.items() if k not in CAPD_BFREE_VOLATILE and not (k == 'lora_last_n' and not v)}
+    stable = {k: v for k, v in cfg.items() if k not in CAPD_BFREE_VOLATILE and not (k == 'lora_last_n' and not v)
+              and not (k in ('lr_schedule', 'min_lr_ratio') and cfg['lr_schedule'] == 'constant')
+              and not (k in ('adapter', 'svd_rank', 'lambda_orth', 'lambda_ksv') and cfg['adapter'] == 'lora')}
     signature = sha(dict(config=stable, val=split_summary['validation_order_hash'],
                          train=split_summary['train_order_hash'], lists=[meta['train_list_md5'], meta['valid_list_md5']]))
     n_ve = split_summary['virtual_epochs']
@@ -304,9 +319,28 @@ def capd_bfree_main(config):
                geometry='B-Free 512, crop<=560, replicate pad to patch multiple (dinov3: none; clip: 518)'))
     log(f'[model] trainable params: {n_train:,}')
     params_lora, params_head = model.lora_parameters(), model.head_parameters()
-    optimizer = torch.optim.AdamW([dict(params=params_lora, lr=cfg['lr_lora']), dict(params=params_head, lr=cfg['lr_head'])],
+    svd_mode = cfg['adapter'] == 'svd'
+    if svd_mode:   # Effort uses Adam: no weight decay on (U, S, V), it would shrink the residual towards 0
+        log(f"[model] adapter=svd (Effort) rank={cfg['svd_rank']} lambda_orth={cfg['lambda_orth']} lambda_ksv={cfg['lambda_ksv']} "
+            f"adapted matrices={sum(m.chunks for m in model.modules() if type(m).__name__ == 'SVDResidualLinear')}")
+    optimizer = torch.optim.AdamW([dict(params=params_lora, lr=cfg['lr_lora'], **(dict(weight_decay=0.0) if svd_mode else {})),
+                                   dict(params=params_head, lr=cfg['lr_head'])],
                                   betas=tuple(cfg['betas']), eps=cfg['eps'], weight_decay=cfg['weight_decay'])
-    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda(cfg))
+    if cfg['lr_schedule'] == 'cosine':
+        import math
+        total_steps = n_ve * (cfg['ve_ids'] // cfg['pairs_per_batch'])
+        w, r = max(1, cfg['warmup_steps']), float(cfg['min_lr_ratio'])
+        def sched_fn(step, w=w, r=r, T=total_steps):
+            if step < w:
+                return (step + 1) / w
+            t = min(1.0, (step - w) / max(1, T - w))
+            return r + (1.0 - r) * 0.5 * (1.0 + math.cos(math.pi * t))
+        log(f"[sched] warmup {w} + cosine -> {r} x LR at step {total_steps} (LoRA {cfg['lr_lora']:.0e} -> {cfg['lr_lora'] * r:.0e}, "
+            f"head {cfg['lr_head']:.0e} -> {cfg['lr_head'] * r:.0e})")
+    else:
+        sched_fn = lr_lambda(cfg)
+        log(f"[sched] warmup {cfg['warmup_steps']} + constant")
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, sched_fn)
     scaler = torch.amp.GradScaler('cuda', enabled=cfg['precision'] == 'fp16')
     stopper = EarlyStopping(cfg['early_stopping'], cfg['patience'], cfg['min_delta'])
     st = dict(ve=0, phase='train', step=0, global_step=0, images_seen=0, best=float('inf'), best_ve=None,
@@ -400,6 +434,10 @@ def capd_bfree_main(config):
                 st['step'] += 1; st['global_step'] += 1; st['images_seen'] += n
                 if not did_backward:
                     continue
+                if svd_mode:   # Effort constraints, once per optimizer step (fp32)
+                    reg_o, reg_k = model.svd_regularizers()
+                    scaler.scale(cfg['lambda_orth'] * reg_o + cfg['lambda_ksv'] * reg_k).backward()
+                    parts['l_orth'], parts['l_ksv'] = float(reg_o.detach()), float(reg_k.detach())
                 scaler.unscale_(optimizer)
                 gnorm = float(torch.nn.utils.clip_grad_norm_(trainables, cfg['grad_clip'] or float('inf')))
                 old = scaler.get_scale()
@@ -408,6 +446,8 @@ def capd_bfree_main(config):
                 r = st['run']
                 if pix_mode:
                     total = parts['l_img'] + cfg['lambda_pix'] * parts['l_pix']
+                    if svd_mode:
+                        total += cfg['lambda_orth'] * parts['l_orth'] + cfg['lambda_ksv'] * parts['l_ksv']
                 else:
                     total = parts['l_img'] + lam_gap * parts['l_gap'] + cfg['lambda_neg'] * parts['l_neg']
                 r['l_pix'] = r.get('l_pix', 0.) + parts['l_pix'] * n
@@ -419,7 +459,8 @@ def capd_bfree_main(config):
                                       lr_head=optimizer.param_groups[1]['lr'], grad_norm=gnorm,
                                       amp_scale=scaler.get_scale(), amp_skipped=skipped, nonfinite_total=st['nonfinite'],
                                       sec_per_img=(time.monotonic() - tick) / max(1, r['images']),
-                                      peak_vram_gb=torch.cuda.max_memory_allocated() / 1e9))
+                                      peak_vram_gb=torch.cuda.max_memory_allocated() / 1e9,
+                                      **(dict(l_orth=parts['l_orth'], l_ksv=parts['l_ksv']) if svd_mode else {})))
                 if st['global_step'] % cfg['log_every_steps'] == 0:
                     eta = (len(batches) - st['step']) * n * (time.monotonic() - tick) / max(1, r['images']) / 3600
                     log(f"[{cfg['run_name']} VE{ve + 1}] step {st['step']}/{len(batches)} "
