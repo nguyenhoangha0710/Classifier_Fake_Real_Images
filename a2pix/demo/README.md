@@ -22,9 +22,10 @@ Có GPU thì chạy fp16, mỗi ảnh dưới 1 giây. Không có GPU thì chạ
 
 ## Ghi chú
 
-- Tiền xử lý giống lúc train: center crop mỗi cạnh tối đa 560 px, pad lặp mép cho chia hết 16, chuẩn hoá ImageNet.
-  Ảnh to hơn 560 px thì mô hình chỉ thấy phần giữa; tab "Ảnh mô hình thấy" hiện đúng vùng đó.
-- Nhãn dùng logit của gap_head, ngưỡng mặc định 0.5, có thanh trượt để đổi ngưỡng.
+- Mô hình xem nguyên ảnh (không cắt, không resize), chỉ pad lặp mép cho chia hết 16, chuẩn hoá ImageNet.
+  Ảnh quá khoảng 1280 x 1280 thì chia ô 1024 px (ô cuối căn sát mép, phủ kín ảnh): nhãn lấy ô có logit cao nhất, heatmap ghép lại.
+  `--mode center560` để crop giữa mỗi cạnh <= 560 như giao thức test trong báo cáo.
+- Nhãn dùng logit của gap_head. Ngưỡng mặc định FPR 5% (phân vị 95% logit ảnh thật trên validation), có thanh trượt và nút về mặc định / P = 0,5.
 - Heatmap = sigmoid(điểm pix_head), phóng từ lưới patch lên kích thước ảnh.
 - Chỉ dùng cho checkpoint `head_mode='gap_pix'`, kể cả các bản ablation (ViT-B/S, rank 4/16, LoRA n block cuối).
 - Nếu import dinov3 báo thiếu thư viện thì pip install đúng thư viện đó.

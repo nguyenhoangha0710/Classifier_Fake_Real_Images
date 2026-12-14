@@ -17,7 +17,8 @@ DINOV3_VARIANTS = {'dinov3': ('dinov3_vitl16', 1024, 24),
                    'dinov3_s': ('dinov3_vits16', 384, 12)}
 PATCH = 16
 MEAN, STD = (.485, .456, .406), (.229, .224, .225)
-CROP_MAX_SIDE = 560   # giống lúc train: center crop mỗi cạnh tối đa 560
+MAX_TOKENS = 6400      # nguyên ảnh quá số patch này (~1280 x 1280) thì chia ô cho khỏi tràn VRAM
+TILE = 1024            # cạnh mỗi ô khi chia (bội của 16)
 
 
 class LoRALinear(nn.Module):
@@ -115,7 +116,8 @@ def find_dinov3_weight(backbone, folder):
 
 
 class Predictor:
-    def __init__(self, checkpoint, dinov3_weights, dinov3_repo, device=None, tau=None):
+    def __init__(self, checkpoint, dinov3_weights, dinov3_repo, device=None, tau=None, mode='full'):
+        self.mode = mode   # 'full' (nguyên ảnh) hoặc 'center560' (giống giao thức test trong báo cáo)
         ck = torch.load(checkpoint, map_location='cpu', weights_only=False)
         cfg = ck.get('config', {})
         if cfg.get('head_mode', 'gap_pix') != 'gap_pix':
@@ -140,31 +142,57 @@ class Predictor:
             tau_source = 'tham số --tau'
         self.info = dict(checkpoint=str(checkpoint), backbone=cfg['backbone'], lora_rank=cfg['lora_rank'],
                          virtual_epoch=ck.get('virtual_epoch'), val_loss=ck.get('val_loss'), device=str(self.device),
-                         run_name=run_name, tau=float(tau), tau_source=tau_source)
+                         run_name=run_name, tau=float(tau), tau_source=tau_source, mode=mode)
 
-    @staticmethod
-    def preprocess(image):
-        """Center crop mỗi cạnh tối đa 560, pad lặp mép cho chia hết 16, chuẩn hoá theo ImageNet."""
-        w, h = image.size
-        cw, ch = min(w, CROP_MAX_SIDE), min(h, CROP_MAX_SIDE)
-        left, top = (w - cw) // 2, (h - ch) // 2
-        crop = image.crop((left, top, left + cw, top + ch))
-        pw, ph = -(-cw // PATCH) * PATCH, -(-ch // PATCH) * PATCH
-        x = torch.from_numpy(np.asarray(crop, dtype=np.float32).copy()).permute(2, 0, 1) / 255.0
-        x = F.pad(x[None], (0, pw - cw, 0, ph - ch), mode='replicate')
+    def _to_tensor(self, img):
+        # pad lặp mép cho chia hết 16 (không cắt, không resize), chuẩn hoá ImageNet
+        w, h = img.size
+        pw, ph = -(-w // PATCH) * PATCH, -(-h // PATCH) * PATCH
+        x = torch.from_numpy(np.asarray(img, dtype=np.float32).copy()).permute(2, 0, 1) / 255.0
+        x = F.pad(x[None], (0, pw - w, 0, ph - h), mode='replicate')
         x = (x - torch.tensor(MEAN)[:, None, None]) / torch.tensor(STD)[:, None, None]
-        return x, crop, (ph // PATCH, pw // PATCH)
+        return x, (ph // PATCH, pw // PATCH)
 
     @torch.no_grad()
-    def predict(self, image):
-        image = image.convert('RGB')
-        x, crop, (gh, gw) = self.preprocess(image)
+    def _run(self, img):
+        x, (gh, gw) = self._to_tensor(img)
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.device.type == 'cuda'):
             s, g = self.model(x.to(self.device))
-        logit = float(g[0])
-        prob = float(torch.sigmoid(g[0]))
-        smap = torch.sigmoid(s[0]).reshape(gh, gw).cpu().numpy()   # xác suất giả của từng patch
-        return dict(prob_fake=prob, logit=logit, patch_prob=smap, crop=crop, grid=(gh, gw))
+        grid = torch.sigmoid(s[0].float()).reshape(1, 1, gh, gw)
+        heat = F.interpolate(grid, size=(gh * PATCH, gw * PATCH), mode='bilinear', align_corners=False)
+        return float(g[0]), heat[0, 0, :img.size[1], :img.size[0]].cpu().numpy(), grid[0, 0].cpu().numpy()
+
+    def predict(self, image):
+        """Mặc định chạy nguyên ảnh; ảnh quá MAX_TOKENS patch thì chia ô TILE px (ô cuối căn sát mép), nhãn lấy ô cao nhất."""
+        image = image.convert('RGB')
+        w, h = image.size
+        if self.mode == 'center560':
+            cw, ch = min(w, 560), min(h, 560)
+            left, top = (w - cw) // 2, (h - ch) // 2
+            image = image.crop((left, top, left + cw, top + ch))
+            w, h = cw, ch
+        if -(-w // PATCH) * -(-h // PATCH) <= MAX_TOKENS:
+            logit, heat, grid = self._run(image)
+            n_tiles, fake_ratio = 1, float((grid >= 0.5).mean())
+        else:
+            heat, logit, n_tiles = np.zeros((h, w), np.float32), -1e9, 0
+            for top in tile_starts(h):
+                for left in tile_starts(w):
+                    z, ht, _ = self._run(image.crop((left, top, min(left + TILE, w), min(top + TILE, h))))
+                    sl = heat[top:top + ht.shape[0], left:left + ht.shape[1]]
+                    np.maximum(sl, ht, out=sl)
+                    logit, n_tiles = max(logit, z), n_tiles + 1
+            fake_ratio = float((heat >= 0.5).mean())
+        return dict(logit=logit, prob_fake=1 / (1 + math.exp(-logit)), heatmap=heat, crop=image,
+                    fake_patch_ratio=fake_ratio, n_tiles=n_tiles, grid=[-(-h // PATCH), -(-w // PATCH)], mode=self.mode)
+
+
+def tile_starts(n):
+    # vị trí các ô dọc một cạnh, ô cuối căn sát mép nên phủ hết ảnh
+    if n <= TILE:
+        return [0]
+    xs = list(range(0, n - TILE + 1, TILE))
+    return xs if xs[-1] + TILE == n else xs + [n - TILE]
 
 
 def colorize(p):
@@ -177,16 +205,9 @@ def colorize(p):
 
 
 def heatmap_images(result, alpha=0.45):
-    """Trả về (heatmap, ảnh chồng heatmap) đúng kích thước vùng crop mà mô hình đã nhìn."""
-    crop = result['crop']
-    cw, ch = crop.size
-    gh, gw = result['grid']
-    big = Image.fromarray((result['patch_prob'] * 255).astype(np.uint8)).resize((gw * PATCH, gh * PATCH),
-                                                                                 Image.Resampling.BILINEAR)
-    big = np.asarray(big.crop((0, 0, cw, ch)), np.float32) / 255.0   # bỏ phần pad
-    heat = Image.fromarray(colorize(big))
-    overlay = Image.blend(crop, heat, alpha)
-    return heat, overlay
+    """Trả về (heatmap, ảnh chồng heatmap) đúng kích thước vùng mô hình đã xem."""
+    heat = Image.fromarray(colorize(result['heatmap']))
+    return heat, Image.blend(result['crop'], heat, alpha)
 
 
 def to_png_bytes(image):

@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A2-pix demo</title>
+<title>Fake Detection</title>
 <style>
   :root { --bg:#f6f6f4; --card:#fff; --ink:#1d1d1f; --muted:#6b6b70; --line:#e3e3e0;
           --real:#1f7a4d; --fake:#b42318; --accent:#2f5bd3; }
@@ -11,7 +11,6 @@
   body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--ink); }
   header { padding:20px 28px 8px; }
   h1 { margin:0; font-size:22px; }
-  header p { margin:4px 0 0; color:var(--muted); font-size:13px; }
   main { display:grid; grid-template-columns: 340px 1fr; gap:20px; padding:16px 28px 28px; }
   .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px; }
   #drop { border:2px dashed var(--line); border-radius:10px; padding:28px 12px; text-align:center; cursor:pointer;
@@ -38,7 +37,6 @@
   .legend { display:flex; align-items:center; gap:8px; font-size:12px; color:var(--muted); margin-top:8px; }
   .legend i { flex:0 0 160px; height:10px; border-radius:5px;
               background:linear-gradient(90deg,#00007f,#0000ff,#00ffff,#ffff00,#ff0000,#7f0000); }
-  .note { font-size:12px; color:var(--muted); margin-top:10px; line-height:1.5; }
   .presets { display:flex; gap:6px; }
   .presets button { margin-top:8px; padding:6px 8px; font-size:12px; background:#ececea; color:var(--ink); }
   .presets button.on { background:var(--ink); color:#fff; }
@@ -49,8 +47,7 @@
 </head>
 <body>
 <header>
-  <h1>A2-pix: ảnh thật hay ảnh AI?</h1>
-  <p id="info">Đang tải thông tin mô hình...</p>
+  <h1>Fake Detection</h1>
 </header>
 <main>
   <section class="card">
@@ -62,11 +59,8 @@
       <button id="tdef" type="button">Mặc định (FPR 5%)</button>
       <button id="thalf" type="button">P = 0,5</button>
     </div>
-    <p class="note" id="tnote"></p>
     <button id="go" disabled>Phân tích</button>
     <div id="err"></div>
-    <p class="note">Ảnh lớn hơn 560 px ở cạnh nào thì mô hình chỉ xem phần giữa 560 px của cạnh đó (giống lúc train).
-      Heatmap là xác suất giả của từng patch 16 x 16. Thanh màu kết quả theo logit z từ -10 đến 10, vạch đen là ngưỡng.</p>
   </section>
   <section class="card">
     <div id="empty">Chưa có kết quả.</div>
@@ -74,18 +68,17 @@
       <p id="verdict"></p>
       <div class="bar"><div id="fill"></div><span id="mark"></span></div>
       <div class="stats">
-        <div class="stat"><b id="pf"></b><small>Xác suất giả (logit <span id="zv"></span>)</small></div>
-        <div class="stat"><b id="ratio"></b><small>Patch giả (≥ 0.5)</small></div>
+        <div class="stat"><b id="pf"></b><small>Xác suất giả · z <span id="zv"></span></small></div>
+        <div class="stat"><b id="ratio"></b><small>Vùng giả</small></div>
         <div class="stat"><b id="maxp"></b><small>Patch cao nhất</small></div>
         <div class="stat"><b id="sec"></b><small>Thời gian</small></div>
       </div>
       <div class="views">
-        <figure><img id="v_crop" alt=""><figcaption>Ảnh mô hình thấy</figcaption></figure>
-        <figure><img id="v_heatmap" alt=""><figcaption>Heatmap xác suất giả</figcaption></figure>
+        <figure><img id="v_crop" alt=""><figcaption>Ảnh</figcaption></figure>
+        <figure><img id="v_heatmap" alt=""><figcaption>Heatmap</figcaption></figure>
         <figure><img id="v_overlay" alt=""><figcaption>Chồng heatmap</figcaption></figure>
       </div>
-      <div class="legend">Heatmap: thật <i></i> giả. Bấm vào ảnh để xem to.</div>
-      <p class="note" id="size"></p>
+      <div class="legend">thật <i></i> giả</div>
     </div>
   </section>
 </main>
@@ -105,12 +98,9 @@ function updTh() {
 }
 
 fetch('/api/info').then(r => r.json()).then(i => {
-  $('info').textContent = `${i.run_name || 'A2-pix'} · ${i.backbone} · LoRA r=${i.lora_rank}` +
-    (i.virtual_epoch ? ` · VE${i.virtual_epoch}` : '') + ` · chạy trên ${i.device}`;
   TAU = i.tau;
-  $('tnote').textContent = `Mặc định τ = ${TAU.toFixed(2)}: cho phép 5% ảnh thật bị báo nhầm là AI (nguồn: ${i.tau_source}).`;
   setTh(TAU);
-}).catch(() => { $('info').textContent = 'Không đọc được thông tin mô hình'; setTh(0); });
+}).catch(() => setTh(0));
 $('tdef').onclick = () => setTh(TAU);
 $('thalf').onclick = () => setTh(0);
 
@@ -128,7 +118,6 @@ $('drop').addEventListener('drop', e => pick(e.dataTransfer.files[0]));
 
 $('th').oninput = updTh;
 
-// bấm vào ảnh để mở bản to ở tab mới
 document.querySelectorAll('.views img').forEach(im => im.onclick = () => {
   if (!im.src) return;
   const w = window.open(); w.document.write(`<img src="${im.src}" style="max-width:100%">`);
@@ -149,7 +138,7 @@ $('go').onclick = async () => {
 
 function show() {
   const th = +$('th').value, p = last.prob_fake, z = last.logit, fake = z >= th;
-  const pos = v => Math.min(100, Math.max(0, (v + 10) * 5));   // thanh màu theo logit, -10 .. 10
+  const pos = v => Math.min(100, Math.max(0, (v + 10) * 5));
   $('empty').hidden = true; $('result').hidden = false;
   $('verdict').textContent = fake ? 'Ảnh AI / bị chỉnh sửa' : 'Ảnh thật';
   $('verdict').className = fake ? 'fake' : 'real';
@@ -161,7 +150,6 @@ function show() {
   $('maxp').textContent = last.max_patch_prob.toFixed(3);
   $('sec').textContent = last.seconds + ' s';
   for (const k of ['crop', 'heatmap', 'overlay']) $('v_' + k).src = last[k];
-  $('size').textContent = `Ảnh gốc ${last.original_size.join(' x ')}, mô hình xem ${last.crop_size.join(' x ')}, lưới ${last.grid[0]} x ${last.grid[1]} patch.`;
 }
 </script>
 </body>

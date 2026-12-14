@@ -53,15 +53,16 @@ def predict(image: UploadFile = File(...)):
     with LOCK:
         result = PREDICTOR.predict(img)
     heat, overlay = heatmap_images(result)
-    p = result['patch_prob']
     return dict(
         prob_fake=result['prob_fake'],
         logit=result['logit'],
         original_size=list(img.size),
         crop_size=list(result['crop'].size),
-        grid=list(result['grid']),
-        fake_patch_ratio=float((p >= 0.5).mean()),
-        max_patch_prob=float(p.max()),
+        grid=result['grid'],
+        n_tiles=result['n_tiles'],
+        mode=result['mode'],
+        fake_patch_ratio=result['fake_patch_ratio'],
+        max_patch_prob=float(result['heatmap'].max()),
         seconds=round(time.time() - t0, 2),
         crop=b64png(result['crop']),
         heatmap=b64png(heat),
@@ -76,6 +77,8 @@ def main():
     ap.add_argument('--dinov3-repo', required=True, help='thư mục code DINOv3 (có dinov3/hub/backbones.py)')
     ap.add_argument('--device', default=None, help="'cuda' hoặc 'cpu' (mặc định: tự chọn)")
     ap.add_argument('--tau', type=float, default=None, help='ngưỡng logit mặc định (bỏ trống: FPR 5%% tính từ validation)')
+    ap.add_argument('--mode', default='full', choices=['full', 'center560'],
+                    help="full: nguyên ảnh (mặc định); center560: crop giữa <= 560 như giao thức test trong báo cáo")
     ap.add_argument('--host', default='127.0.0.1')
     ap.add_argument('--port', type=int, default=8990)
     args = ap.parse_args()
@@ -86,7 +89,7 @@ def main():
         raise SystemExit(f'Không thấy dinov3/hub/backbones.py trong {repo}. '
                          'Clone code: git clone https://github.com/facebookresearch/dinov3')
     print('Đang nạp mô hình...', flush=True)
-    PREDICTOR = Predictor(args.checkpoint, args.dinov3_weights, repo, args.device, args.tau)
+    PREDICTOR = Predictor(args.checkpoint, args.dinov3_weights, repo, args.device, args.tau, args.mode)
     print('Xong:', PREDICTOR.info, flush=True)
     print(f'Mở trình duyệt: http://{args.host}:{args.port}', flush=True)
     uvicorn.run(app, host=args.host, port=args.port, workers=1)
