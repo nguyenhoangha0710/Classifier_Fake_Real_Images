@@ -1,6 +1,6 @@
 # Demo A2-pix (chạy local)
 
-Web nhỏ: tải một ảnh lên, trả về nhãn thật / giả, xác suất giả và heatmap từng patch 16 x 16 (lấy từ pix_head).
+Web nhỏ (FastAPI, cổng 8990): tải một ảnh lên, trả về nhãn thật / giả, xác suất giả và heatmap từng patch 16 x 16 (lấy từ pix_head).
 
 ## Cần chuẩn bị
 
@@ -16,9 +16,9 @@ Web nhỏ: tải một ảnh lên, trả về nhãn thật / giả, xác suất 
 python app.py --checkpoint path\to\best.pt --dinov3-weights path\to\dinov3_vitl16_...pth --dinov3-repo path\to\dinov3
 ```
 
-hoặc sửa 3 đường dẫn trong `run_demo.bat` rồi bấm đúp. Sau đó mở http://127.0.0.1:7860
+hoặc sửa 3 đường dẫn trong `run_demo.bat` rồi bấm đúp. Sau đó mở http://127.0.0.1:8990
 
-Có GPU thì chạy fp16, mỗi ảnh dưới 1 giây. Không có GPU thì chạy CPU, mất vài giây đến vài chục giây mỗi ảnh. Ép chạy CPU: thêm `--device cpu`.
+Có GPU thì chạy fp16, mỗi ảnh dưới 1 giây. Không có GPU thì chạy CPU, mất vài giây đến vài chục giây mỗi ảnh. Ép chạy CPU: thêm `--device cpu`. Đổi cổng: `--port <số>`.
 
 ## Ghi chú
 

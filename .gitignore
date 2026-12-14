@@ -21,6 +21,7 @@ dist/
 
 # Notebook cache
 .ipynb_checkpoints/
+/a2pix/notebooks/01_train/main_a2pix_dinov3_vitl_chu_thich.ipynb
 
 # Experiment outputs
 outputs/

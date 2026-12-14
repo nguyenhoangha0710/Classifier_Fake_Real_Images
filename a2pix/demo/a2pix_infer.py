@@ -89,6 +89,23 @@ class A2Pix(nn.Module):
         return s.float(), g.float()
 
 
+TAU_REPORT_B8 = -5.40   # τ FPR5 của b8_dinov3_gap_pix trong báo cáo (dùng khi không có file validation)
+
+
+def fpr5_threshold(checkpoint, virtual_epoch, run_name=None):
+    """Ngưỡng logit chấp nhận 5% ảnh thật bị báo nhầm: phân vị 95% z của ảnh thật trên validation (native + processed)."""
+    import csv
+    f = Path(checkpoint).parent / f'validation_predictions_ve{virtual_epoch}.csv'
+    if virtual_epoch and f.is_file():
+        with open(f, newline='') as fh:
+            rows = list(csv.DictReader(fh))
+        z = np.array([float(r[k]) for r in rows for k in ('z_real_native', 'z_real_processed')])
+        return float(np.quantile(z, 0.95)), f.name
+    if run_name == 'b8_dinov3_gap_pix':
+        return TAU_REPORT_B8, 'báo cáo, b8_dinov3_gap_pix'
+    return 0.0, 'không có file validation, dùng P = 0,5'
+
+
 def find_dinov3_weight(backbone, folder):
     prefix = f'{DINOV3_VARIANTS[backbone][0]}_pretrain_lvd1689m'
     hits = sorted(Path(folder).rglob(f'{prefix}*.pth'))
@@ -98,7 +115,7 @@ def find_dinov3_weight(backbone, folder):
 
 
 class Predictor:
-    def __init__(self, checkpoint, dinov3_weights, dinov3_repo, device=None):
+    def __init__(self, checkpoint, dinov3_weights, dinov3_repo, device=None, tau=None):
         ck = torch.load(checkpoint, map_location='cpu', weights_only=False)
         cfg = ck.get('config', {})
         if cfg.get('head_mode', 'gap_pix') != 'gap_pix':
@@ -110,14 +127,20 @@ class Predictor:
             weights = find_dinov3_weight(cfg['backbone'], weights)
         self.device = torch.device(device or ('cuda' if torch.cuda.is_available() else 'cpu'))
         model = A2Pix(cfg, weights, dinov3_repo)
-        missing, unexpected = model.load_state_dict(ck['model'], strict=False)
+        state = {k: v for k, v in ck['model'].items() if not k.startswith('backbone.lora_root.')}   # bỏ key lặp
+        missing, unexpected = model.load_state_dict(state, strict=False)
         bad_missing = [k for k in missing if k.endswith(('lora_A', 'lora_B')) or not k.startswith('backbone.')]
         if bad_missing or unexpected:
             raise RuntimeError(f'Checkpoint không khớp mô hình. Thiếu: {bad_missing[:5]}  Thừa: {list(unexpected)[:5]}')
         self.model = model.to(self.device).eval()
+        run_name = ck.get('config', {}).get('run_name')
+        if tau is None:
+            tau, tau_source = fpr5_threshold(checkpoint, ck.get('virtual_epoch'), run_name)
+        else:
+            tau_source = 'tham số --tau'
         self.info = dict(checkpoint=str(checkpoint), backbone=cfg['backbone'], lora_rank=cfg['lora_rank'],
                          virtual_epoch=ck.get('virtual_epoch'), val_loss=ck.get('val_loss'), device=str(self.device),
-                         run_name=ck.get('config', {}).get('run_name'))
+                         run_name=run_name, tau=float(tau), tau_source=tau_source)
 
     @staticmethod
     def preprocess(image):
@@ -138,9 +161,10 @@ class Predictor:
         x, crop, (gh, gw) = self.preprocess(image)
         with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.device.type == 'cuda'):
             s, g = self.model(x.to(self.device))
+        logit = float(g[0])
         prob = float(torch.sigmoid(g[0]))
         smap = torch.sigmoid(s[0]).reshape(gh, gw).cpu().numpy()   # xác suất giả của từng patch
-        return dict(prob_fake=prob, patch_prob=smap, crop=crop, grid=(gh, gw))
+        return dict(prob_fake=prob, logit=logit, patch_prob=smap, crop=crop, grid=(gh, gw))
 
 
 def colorize(p):
