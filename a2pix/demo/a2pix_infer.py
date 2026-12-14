@@ -1,0 +1,171 @@
+# Dựng lại mô hình A2-pix để chạy dự đoán trên một ảnh (không cần code GSD hay Kaggle).
+# Kiến trúc và tên tham số giống model.py nên nạp thẳng được best.pt / ve_00x.pt đã train.
+import io
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+
+# tên backbone -> (hàm dựng trong dinov3.hub.backbones, số chiều token, số block)
+DINOV3_VARIANTS = {'dinov3': ('dinov3_vitl16', 1024, 24),
+                   'dinov3_b': ('dinov3_vitb16', 768, 12),
+                   'dinov3_s': ('dinov3_vits16', 384, 12)}
+PATCH = 16
+MEAN, STD = (.485, .456, .406), (.229, .224, .225)
+CROP_MAX_SIDE = 560   # giống lúc train: center crop mỗi cạnh tối đa 560
+
+
+class LoRALinear(nn.Module):
+    def __init__(self, base, r, alpha):
+        super().__init__()
+        self.base = base
+        self.lora_A = nn.Parameter(torch.zeros(r, base.in_features))
+        self.lora_B = nn.Parameter(torch.zeros(base.out_features, r))
+        self.scale = float(alpha) / float(r)
+
+    in_features = property(lambda self: self.base.in_features)
+    out_features = property(lambda self: self.base.out_features)
+    weight = property(lambda self: self.base.weight)
+    bias = property(lambda self: self.base.bias)
+
+    def forward(self, x):
+        return self.base(x) + F.linear(F.linear(x, self.lora_A), self.lora_B) * self.scale
+
+
+def add_lora_layers(root, names, r, alpha):
+    targets = [(parent, name, child) for parent in root.modules()
+               for name, child in parent.named_children()
+               if name in names and isinstance(child, nn.Linear)]
+    for parent, name, child in targets:
+        setattr(parent, name, LoRALinear(child, r, alpha))
+    return len(targets)
+
+
+class Dinov3Backbone(nn.Module):
+    def __init__(self, backbone, weights, repo):
+        super().__init__()
+        if str(repo) not in sys.path:
+            sys.path.insert(0, str(repo))
+        import dinov3.hub.backbones as hub
+        ctor, dim, depth = DINOV3_VARIANTS[backbone]
+        m = getattr(hub, ctor)(pretrained=False)
+        m.load_state_dict(torch.load(weights, map_location='cpu', weights_only=True), strict=True)
+        self.m = m.requires_grad_(False)
+        self.dim, self.depth = dim, depth
+        self.prefix = 1 + int(m.n_storage_tokens)   # bỏ CLS + register token
+
+    def forward(self, x):
+        m = self.m
+        t, (H, W) = m.prepare_tokens_with_masks(x, None)
+        rope = m.rope_embed(H=H, W=W) if m.rope_embed is not None else None
+        for blk in m.blocks:
+            t = blk(t, rope)
+        return m.norm(t[:, self.prefix:])
+
+
+class A2Pix(nn.Module):
+    """Backbone DINOv3 + LoRA, gap_head cho nhãn cả ảnh, pix_head cho điểm từng patch."""
+
+    def __init__(self, cfg, weights, repo):
+        super().__init__()
+        self.backbone = Dinov3Backbone(cfg['backbone'], weights, repo)
+        last_n = int(cfg.get('lora_last_n') or 0)
+        blocks = self.backbone.m.blocks
+        root = blocks[len(blocks) - last_n:] if last_n else blocks
+        add_lora_layers(root, ('qkv', 'proj', 'fc1', 'fc2'), cfg['lora_rank'], cfg['lora_alpha'])
+        d = self.backbone.dim
+        self.gap_head = nn.Linear(d, 1)
+        self.pix_head = nn.Linear(d, 1)
+
+    def forward(self, x):
+        tok = self.backbone(x)
+        s = self.pix_head(tok).squeeze(-1)              # điểm từng patch
+        g = self.gap_head(tok.mean(1)).squeeze(1)       # logit cả ảnh
+        return s.float(), g.float()
+
+
+def find_dinov3_weight(backbone, folder):
+    prefix = f'{DINOV3_VARIANTS[backbone][0]}_pretrain_lvd1689m'
+    hits = sorted(Path(folder).rglob(f'{prefix}*.pth'))
+    if not hits:
+        raise FileNotFoundError(f'Không thấy file {prefix}*.pth trong {folder}')
+    return hits[0]
+
+
+class Predictor:
+    def __init__(self, checkpoint, dinov3_weights, dinov3_repo, device=None):
+        ck = torch.load(checkpoint, map_location='cpu', weights_only=False)
+        cfg = ck.get('config', {})
+        if cfg.get('head_mode', 'gap_pix') != 'gap_pix':
+            raise ValueError(f"Checkpoint có head_mode={cfg.get('head_mode')}, demo này chỉ dùng cho A2-pix (gap_pix)")
+        cfg = dict(backbone=cfg.get('backbone', 'dinov3'), lora_rank=cfg.get('lora_rank', 8),
+                   lora_alpha=cfg.get('lora_alpha', 8.0), lora_last_n=cfg.get('lora_last_n', 0))
+        weights = Path(dinov3_weights)
+        if weights.is_dir():
+            weights = find_dinov3_weight(cfg['backbone'], weights)
+        self.device = torch.device(device or ('cuda' if torch.cuda.is_available() else 'cpu'))
+        model = A2Pix(cfg, weights, dinov3_repo)
+        missing, unexpected = model.load_state_dict(ck['model'], strict=False)
+        bad_missing = [k for k in missing if k.endswith(('lora_A', 'lora_B')) or not k.startswith('backbone.')]
+        if bad_missing or unexpected:
+            raise RuntimeError(f'Checkpoint không khớp mô hình. Thiếu: {bad_missing[:5]}  Thừa: {list(unexpected)[:5]}')
+        self.model = model.to(self.device).eval()
+        self.info = dict(checkpoint=str(checkpoint), backbone=cfg['backbone'], lora_rank=cfg['lora_rank'],
+                         virtual_epoch=ck.get('virtual_epoch'), val_loss=ck.get('val_loss'), device=str(self.device),
+                         run_name=ck.get('config', {}).get('run_name'))
+
+    @staticmethod
+    def preprocess(image):
+        """Center crop mỗi cạnh tối đa 560, pad lặp mép cho chia hết 16, chuẩn hoá theo ImageNet."""
+        w, h = image.size
+        cw, ch = min(w, CROP_MAX_SIDE), min(h, CROP_MAX_SIDE)
+        left, top = (w - cw) // 2, (h - ch) // 2
+        crop = image.crop((left, top, left + cw, top + ch))
+        pw, ph = -(-cw // PATCH) * PATCH, -(-ch // PATCH) * PATCH
+        x = torch.from_numpy(np.asarray(crop, dtype=np.float32).copy()).permute(2, 0, 1) / 255.0
+        x = F.pad(x[None], (0, pw - cw, 0, ph - ch), mode='replicate')
+        x = (x - torch.tensor(MEAN)[:, None, None]) / torch.tensor(STD)[:, None, None]
+        return x, crop, (ph // PATCH, pw // PATCH)
+
+    @torch.no_grad()
+    def predict(self, image):
+        image = image.convert('RGB')
+        x, crop, (gh, gw) = self.preprocess(image)
+        with torch.autocast(self.device.type, dtype=torch.float16, enabled=self.device.type == 'cuda'):
+            s, g = self.model(x.to(self.device))
+        prob = float(torch.sigmoid(g[0]))
+        smap = torch.sigmoid(s[0]).reshape(gh, gw).cpu().numpy()   # xác suất giả của từng patch
+        return dict(prob_fake=prob, patch_prob=smap, crop=crop, grid=(gh, gw))
+
+
+def colorize(p):
+    """Bản đồ xác suất [0, 1] -> ảnh màu kiểu jet (xanh = thật, đỏ = giả)."""
+    p = np.clip(p, 0, 1)
+    r = np.clip(1.5 - np.abs(4 * p - 3), 0, 1)
+    g = np.clip(1.5 - np.abs(4 * p - 2), 0, 1)
+    b = np.clip(1.5 - np.abs(4 * p - 1), 0, 1)
+    return (np.stack([r, g, b], -1) * 255).astype(np.uint8)
+
+
+def heatmap_images(result, alpha=0.45):
+    """Trả về (heatmap, ảnh chồng heatmap) đúng kích thước vùng crop mà mô hình đã nhìn."""
+    crop = result['crop']
+    cw, ch = crop.size
+    gh, gw = result['grid']
+    big = Image.fromarray((result['patch_prob'] * 255).astype(np.uint8)).resize((gw * PATCH, gh * PATCH),
+                                                                                 Image.Resampling.BILINEAR)
+    big = np.asarray(big.crop((0, 0, cw, ch)), np.float32) / 255.0   # bỏ phần pad
+    heat = Image.fromarray(colorize(big))
+    overlay = Image.blend(crop, heat, alpha)
+    return heat, overlay
+
+
+def to_png_bytes(image):
+    buf = io.BytesIO()
+    image.save(buf, format='PNG')
+    return buf.getvalue()

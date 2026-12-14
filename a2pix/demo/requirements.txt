@@ -1,0 +1,4 @@
+torch>=2.1
+numpy
+pillow
+flask>=3.0

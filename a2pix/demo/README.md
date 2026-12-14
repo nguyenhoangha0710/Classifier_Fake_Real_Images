@@ -1,0 +1,30 @@
+# Demo A2-pix (chạy local)
+
+Web nhỏ: tải một ảnh lên, trả về nhãn thật / giả, xác suất giả và heatmap từng patch 16 x 16 (lấy từ pix_head).
+
+## Cần chuẩn bị
+
+1. Checkpoint A2-pix: `best.pt` trong output Kaggle của run `b8_dinov3_gap_pix` (`capd_tn2_gap_pix/b8_dinov3_gap_pix/seed42/best.pt`).
+   Checkpoint chỉ chứa LoRA + head (khoảng 12 MB), cấu hình (backbone, rank LoRA) đọc thẳng từ file.
+2. Weight DINOv3 ViT-L/16: `dinov3_vitl16_pretrain_lvd1689m-8aa4cbdd.pth` (dataset hadinho0710/dinov3-weight). Có thể đưa đường dẫn file hoặc thư mục chứa file.
+3. Code DINOv3: `git clone https://github.com/facebookresearch/dinov3` (hoặc thư mục `dinov3_repo` trong dataset trên).
+4. Thư viện: `pip install -r requirements.txt` (torch nên cài bản CUDA nếu máy có GPU NVIDIA).
+
+## Chạy
+
+```
+python app.py --checkpoint path\to\best.pt --dinov3-weights path\to\dinov3_vitl16_...pth --dinov3-repo path\to\dinov3
+```
+
+hoặc sửa 3 đường dẫn trong `run_demo.bat` rồi bấm đúp. Sau đó mở http://127.0.0.1:7860
+
+Có GPU thì chạy fp16, mỗi ảnh dưới 1 giây. Không có GPU thì chạy CPU, mất vài giây đến vài chục giây mỗi ảnh. Ép chạy CPU: thêm `--device cpu`.
+
+## Ghi chú
+
+- Tiền xử lý giống lúc train: center crop mỗi cạnh tối đa 560 px, pad lặp mép cho chia hết 16, chuẩn hoá ImageNet.
+  Ảnh to hơn 560 px thì mô hình chỉ thấy phần giữa; tab "Ảnh mô hình thấy" hiện đúng vùng đó.
+- Nhãn dùng logit của gap_head, ngưỡng mặc định 0.5, có thanh trượt để đổi ngưỡng.
+- Heatmap = sigmoid(điểm pix_head), phóng từ lưới patch lên kích thước ảnh.
+- Chỉ dùng cho checkpoint `head_mode='gap_pix'`, kể cả các bản ablation (ViT-B/S, rank 4/16, LoRA n block cuối).
+- Nếu import dinov3 báo thiếu thư viện thì pip install đúng thư viện đó.
